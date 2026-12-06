@@ -1,0 +1,1 @@
+# BriefMind AI backend package
