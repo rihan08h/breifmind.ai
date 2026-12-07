@@ -12,10 +12,12 @@ from pydantic import BaseModel
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(BACKEND_ROOT / '.env', override=False)
 
-DEFAULT_MODEL = 'gemini-flash-latest'
+DEFAULT_MODEL = 'gemini-3.5-flash-lite'
 MODEL_DISCOVERY_TTL_SECONDS = 600
-MAX_DISCOVERED_FALLBACKS = 6
+FAILED_MODEL_COOLDOWN_SECONDS = 600
+MAX_DISCOVERED_FALLBACKS = 8
 _ACTIVE_MODEL: str | None = None
+_FAILED_MODELS: dict[str, float] = {}
 _DISCOVERY_CACHE: dict[str, Any] = {'checked_at': 0.0, 'models': []}
 
 
@@ -58,6 +60,16 @@ def record_working_model(model_name: str | None) -> None:
     clean = (model_name or '').strip()
     if clean:
         _ACTIVE_MODEL = clean
+        _FAILED_MODELS.pop(clean, None)
+
+
+def clear_failing_active_model(model_name: str | None) -> None:
+    global _ACTIVE_MODEL
+    clean = (model_name or '').strip()
+    if clean:
+        _FAILED_MODELS[clean] = time.time() + FAILED_MODEL_COOLDOWN_SECONDS
+    if _ACTIVE_MODEL and clean and _ACTIVE_MODEL == clean:
+        _ACTIVE_MODEL = None
 
 
 def configured_fallback_models() -> list[str]:
@@ -75,11 +87,12 @@ def discover_available_models(force: bool = False) -> list[dict[str, Any]]:
     api_key = require_gemini_api_key()
     try:
         from google import genai
+        from google.genai import types
     except ImportError as exc:
         raise AIServiceError('The Gemini SDK is missing.', status_code=503) from exc
 
     try:
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=15_000))
         discovered: list[dict[str, Any]] = []
         for model in client.models.list():
             actions = [a.lower() for a in (getattr(model, 'supported_actions', None) or [])]
@@ -103,12 +116,26 @@ def discover_available_models(force: bool = False) -> list[dict[str, Any]]:
 
 
 _NON_CHAT_TOKENS = (
-    'image', 'tts', 'live', 'audio', 'embedding', 'imagen', 'veo', 'aqa', 'robotics', 'computer-use',
+    'image', 'tts', 'live', 'audio', 'embedding', 'imagen', 'veo', 'aqa',
+    'robotics', 'computer-use', 'nano-banana', 'omni', '2.5-',
 )
 
 
+def _model_priority(name: str) -> tuple[int, str]:
+    low = name.lower()
+    if '3.5-flash-lite' in low:
+        return (0, name)
+    if 'flash-lite' in low:
+        return (1, name)
+    if '3.5-flash' in low or '3.6-flash' in low or '3.7-flash' in low:
+        return (2, name)
+    if 'flash' in low:
+        return (3, name)
+    return (4, name)
+
+
 def _discovered_fallbacks(*, auto_discover: bool = False) -> list[str]:
-    """Prefer fast flash/pro chat models from the live catalogue for automatic fallback."""
+    """Prefer fast, reliable flash-lite / flash chat models from the live catalogue."""
     models = _DISCOVERY_CACHE.get('models') or []
     if not models and auto_discover and get_gemini_api_key():
         try:
@@ -120,9 +147,8 @@ def _discovered_fallbacks(*, auto_discover: bool = False) -> list[str]:
         for item in models
         if not any(tok in item['name'].lower() for tok in _NON_CHAT_TOKENS)
     ]
-    flash = [n for n in names if 'flash' in n.lower()]
-    others = [n for n in names if n not in flash]
-    return (flash + others)[:MAX_DISCOVERED_FALLBACKS]
+    names.sort(key=_model_priority)
+    return names[:MAX_DISCOVERED_FALLBACKS]
 
 
 def candidate_models(
@@ -130,12 +156,24 @@ def candidate_models(
     *,
     auto_discover: bool = False,
 ) -> list[str]:
+    now = time.time()
     ordered: list[str] = []
     fallbacks = configured_fallback_models() or _discovered_fallbacks(auto_discover=auto_discover)
-    for model in (_ACTIVE_MODEL, preferred_model, get_primary_model(), *fallbacks):
+    raw_chain = (_ACTIVE_MODEL, preferred_model, get_primary_model(), *fallbacks)
+    for model in raw_chain:
         clean = (model or '').strip()
-        if clean and clean not in ordered:
-            ordered.append(clean)
+        if not clean or clean in ordered:
+            continue
+        cooldown_until = _FAILED_MODELS.get(clean, 0.0)
+        if cooldown_until > now:
+            continue
+        ordered.append(clean)
+    # If every candidate was in cooldown, fall back to full list without cooldown filter
+    if not ordered:
+        for model in raw_chain:
+            clean = (model or '').strip()
+            if clean and clean not in ordered:
+                ordered.append(clean)
     return ordered
 
 
@@ -190,7 +228,7 @@ def generate_structured_with_fallback(
             status_code=503,
         ) from exc
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=25_000))
     models = candidate_models(auto_discover=True)
     last_error: Exception | None = None
 
@@ -243,7 +281,12 @@ def generate_structured_with_fallback(
     raise AIServiceError(f'Gemini AI request failed across fallback models: {detail}', status_code=status)
 
 
-def create_chat_model(model_name: str | None = None, *, temperature: float = 0.2) -> Any:
+def create_chat_model(
+    model_name: str | None = None,
+    *,
+    temperature: float = 0.2,
+    timeout: int = 90,
+) -> Any:
     """Create a LangChain ChatGoogleGenerativeAI instance for LangGraph agents."""
     api_key = require_gemini_api_key()
     try:
@@ -259,7 +302,7 @@ def create_chat_model(model_name: str | None = None, *, temperature: float = 0.2
         temperature=temperature,
         google_api_key=api_key,
         max_retries=0,
-        timeout=20,
+        timeout=timeout,
     )
 
 
@@ -300,7 +343,7 @@ def probe_model_inference(model_name: str) -> dict[str, Any]:
     except ImportError as exc:
         raise AIServiceError('The Gemini SDK is missing.', status_code=503) from exc
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=20_000))
     started = time.perf_counter()
     try:
         response = client.models.generate_content(

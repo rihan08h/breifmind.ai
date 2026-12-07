@@ -130,7 +130,7 @@ class AgenticIntegrationTests(unittest.TestCase):
                 return _FakeResponse()
 
         class _FakeClient:
-            def __init__(self, api_key):
+            def __init__(self, api_key, **_kwargs):
                 self.models = _FakeModels()
 
         with (

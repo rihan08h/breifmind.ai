@@ -4,9 +4,10 @@ import sqlite3
 from typing import List, Optional
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+import httpx
 from sse_starlette.sse import EventSourceResponse
 
 from .agent_orchestrator import run_project_copilot_agent
@@ -18,6 +19,7 @@ from .pipeline_jobs import (
     start_pipeline_job,
     stream_job_events,
 )
+from .sandbox_runtime import run_terminal_websocket, supervisor
 from .ai_interface import (
     AIServiceError,
     BRIEF_SECTIONS,
@@ -31,6 +33,7 @@ from .coding_agent import (
     answer_with_agent_async,
     create_project_zip,
     delete_project_workspace,
+    new_project_id,
 )
 from .database import get_connection, init_db
 from .gemini_client import get_ai_runtime_status
@@ -80,6 +83,7 @@ from .schemas import (
     CompileBriefRequest,
     CreateBriefVersionRequest,
     CreateRequirementRequest,
+    InitBuildWorkspaceRequest,
     ModelProbeRequest,
     ReviewRequirementRequest,
     StartPipelineRequest,
@@ -117,6 +121,15 @@ app.add_middleware(
     allow_headers=['*'],
 )
 app.include_router(auth_router)
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(_request: Request, exc: Exception):
+    """Return structured JSON inside CORSMiddleware so browsers never mask 500s as Network Error."""
+    return JSONResponse(
+        status_code=500,
+        content={'detail': f'Internal server error: {str(exc)[:300]}'},
+    )
 
 
 def get_db():
@@ -324,6 +337,39 @@ def api_list_agent_builds(
     return list_agent_builds(db, linked_project_id=linked_project_id)
 
 
+@app.post('/api/agent/builds/init', response_model=AgentBuildRecord)
+def api_init_agent_build(
+    payload: InitBuildWorkspaceRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    linked_id = (payload.linked_project_id or '').strip() or None
+    if linked_id:
+        existing = list_agent_builds(db, linked_project_id=linked_id)
+        if existing:
+            rec = existing[0]
+            rec.files = AgentWorkspace(rec.id).list_files()
+            return rec
+    build_id = new_project_id()
+    ws = AgentWorkspace(build_id, linked_project_id=linked_id)
+    linked_proj = get_project(db, linked_id) if linked_id else None
+    title = (payload.title or '').strip() or (
+        f'{linked_proj.title} — Workspace' if linked_proj else f'Workspace {build_id[-6:]}'
+    )
+    ts = _now_iso()
+    record = AgentBuildRecord(
+        id=build_id,
+        linked_project_id=linked_id,
+        title=title,
+        files=ws.list_files(),
+        messages=[],
+        tool_trace=[],
+        model_used='',
+        created_at=ts,
+        updated_at=ts,
+    )
+    return save_agent_build(db, record)
+
+
 @app.get('/api/agent/builds/{build_id}', response_model=AgentBuildRecord)
 def api_get_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_db)):
     record = get_agent_build(db, build_id)
@@ -438,6 +484,66 @@ def api_download_agent_project(project_id: str):
         media_type='application/zip',
         headers={'Content-Disposition': f'attachment; filename="{filename}"'},
     )
+
+
+@app.get('/api/agent/builds/{build_id}/process')
+def api_build_process_status(build_id: str):
+    return supervisor.status(build_id)
+
+
+@app.post('/api/agent/builds/{build_id}/process/start')
+def api_build_process_start(build_id: str):
+    try:
+        return supervisor.start(build_id)
+    except CodeAgentError as exc:
+        _raise_code_agent_http_error(exc)
+
+
+@app.post('/api/agent/builds/{build_id}/process/stop')
+def api_build_process_stop(build_id: str):
+    return supervisor.stop(build_id)
+
+
+@app.post('/api/agent/builds/{build_id}/process/restart')
+def api_build_process_restart(build_id: str):
+    try:
+        return supervisor.restart(build_id)
+    except CodeAgentError as exc:
+        _raise_code_agent_http_error(exc)
+
+
+@app.api_route('/api/agent/builds/{build_id}/preview', methods=['GET', 'HEAD'])
+@app.api_route('/api/agent/builds/{build_id}/preview/{subpath:path}', methods=['GET', 'HEAD'])
+async def api_build_preview_proxy(build_id: str, request: Request, subpath: str = ''):
+    port = supervisor.get_port(build_id)
+    if port is None:
+        raise HTTPException(
+            status_code=503,
+            detail='Preview server is not running for this build. Start it first.',
+        )
+    query = f'?{request.url.query}' if request.url.query else ''
+    target_url = f'http://127.0.0.1:{port}/{subpath}{query}'
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
+            upstream = await client.request(request.method, target_url)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f'Preview proxy error: {exc}') from exc
+
+    excluded = {'content-encoding', 'transfer-encoding', 'connection', 'x-frame-options'}
+    headers = {
+        k: v for k, v in upstream.headers.items() if k.lower() not in excluded
+    }
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        headers=headers,
+        media_type=upstream.headers.get('content-type'),
+    )
+
+
+@app.websocket('/api/agent/builds/{build_id}/terminal')
+async def api_build_terminal_ws(websocket: WebSocket, build_id: str):
+    await run_terminal_websocket(websocket, build_id)
 
 
 @app.get('/api/projects', response_model=List[ProjectSummary])
@@ -655,7 +761,26 @@ def api_answer_question(
                 requirement.approved = False
                 requirement.is_blocker = True
 
-    if result.next_question:
+    has_unresolved_reqs = any(
+        req.status in ('MISSING', 'UNVERIFIED') for req in project.requirements
+    )
+    existing_prompts = {
+        ' '.join(q.prompt.lower().split()) for q in project.questions
+    }
+    confirmed_ids = {
+        req.id for req in project.requirements if req.status == 'CONFIRMED'
+    }
+
+    should_append_next = False
+    if result.next_question and has_unresolved_reqs:
+        norm_prompt = ' '.join(result.next_question.prompt.lower().split())
+        target_id = result.next_question.target_req_id
+        is_duplicate_prompt = norm_prompt in existing_prompts
+        targets_confirmed = bool(target_id and target_id in confirmed_ids)
+        if not is_duplicate_prompt and not targets_confirmed:
+            should_append_next = True
+
+    if should_append_next and result.next_question:
         project.questions.append(result.next_question)
     elif all(q.answered for q in project.questions):
         project.stage = 'VALIDATION'

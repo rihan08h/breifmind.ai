@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
+import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -10,6 +12,7 @@ from .database import get_db_path
 from .gemini_client import (
     AIServiceError,
     candidate_models,
+    clear_failing_active_model,
     create_chat_model,
     is_model_unavailable_error,
     is_rate_limit_error,
@@ -195,6 +198,263 @@ def _extract_answer_and_trace(
     return answer, trace_order
 
 
+async def _run_openai_compat_mcp_agent(
+    *,
+    all_tools: list[Any],
+    tool_server_map: dict[str, str],
+    system_instruction: str,
+    formatted_history: list[tuple[str, str]],
+    clean_message: str,
+    temperature: float,
+    max_steps: int = 20,
+) -> dict[str, Any] | None:
+    """Fail over MCP tool-calling agent execution to configured OpenAI-compatible providers (e.g. NVIDIA NIM)."""
+    repo_root = str(BACKEND_ROOT.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from openai import AsyncOpenAI
+        from LLM import get_router
+    except Exception:
+        return None
+
+    router = get_router()
+    ranked = [
+        spec
+        for spec, _score in router.rank_candidates(task='frontend', complexity='high')
+        if spec.provider != 'gemini'
+    ]
+    if not ranked:
+        return None
+
+    tools_by_name = {t.name: t for t in all_tools}
+    oai_tools = []
+    for t in all_tools:
+        schema = getattr(t, 'args_schema', None)
+        if isinstance(schema, dict):
+            params = schema
+        elif hasattr(schema, 'model_json_schema'):
+            params = schema.model_json_schema()
+        else:
+            params = {'type': 'object', 'properties': {}}
+        oai_tools.append({
+            'type': 'function',
+            'function': {
+                'name': t.name,
+                'description': (getattr(t, 'description', '') or '')[:500],
+                'parameters': params,
+            },
+        })
+
+    for spec in ranked[:3]:
+        prov = router.registry.providers.get(spec.provider)
+        if not prov or not prov.configured:
+            continue
+        print(
+            f'[BriefMind Agent] Failing over MCP agent to {spec.provider}:{spec.model_name}',
+            file=sys.stderr,
+        )
+        client = AsyncOpenAI(
+            api_key=prov.resolve_api_key(),
+            base_url=prov.resolve_base_url(),
+            timeout=60.0,
+            max_retries=0,
+        )
+        msgs: list[dict[str, Any]] = [{'role': 'system', 'content': system_instruction}]
+        for role, content in formatted_history:
+            msgs.append({'role': role, 'content': content})
+        msgs.append({'role': 'user', 'content': clean_message})
+        tool_trace: list[dict[str, Any]] = []
+
+        try:
+            for _step in range(max_steps):
+                resp = await client.chat.completions.create(
+                    model=spec.model_name,
+                    messages=msgs,
+                    tools=oai_tools if oai_tools else None,
+                    temperature=temperature,
+                    max_tokens=4096,
+                )
+                choice = resp.choices[0].message
+                tool_calls = getattr(choice, 'tool_calls', None) or []
+                if not tool_calls:
+                    answer = (choice.content or '').strip()
+                    if answer:
+                        return {
+                            'answer': answer,
+                            'tool_trace': tool_trace,
+                            'model_used': f'{spec.provider}:{spec.model_name}',
+                        }
+                    break
+
+                msgs.append({
+                    'role': 'assistant',
+                    'content': choice.content or '',
+                    'tool_calls': [
+                        {
+                            'id': tc.id,
+                            'type': 'function',
+                            'function': {
+                                'name': tc.function.name,
+                                'arguments': tc.function.arguments or '{}',
+                            },
+                        }
+                        for tc in tool_calls
+                    ],
+                })
+
+                for tc in tool_calls:
+                    t_name = tc.function.name
+                    try:
+                        parsed_args = json.loads(tc.function.arguments or '{}')
+                    except Exception:
+                        parsed_args = {}
+                    tool_obj = tools_by_name.get(t_name)
+                    status = 'ok'
+                    if tool_obj is None:
+                        out_str = json.dumps({'error': f'Unknown tool: {t_name}'})
+                        status = 'error'
+                    else:
+                        try:
+                            raw_out = await tool_obj.ainvoke(parsed_args)
+                            out_str = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, default=str)
+                        except Exception as tool_exc:  # noqa: BLE001
+                            out_str = json.dumps({'error': str(tool_exc)[:300]})
+                            status = 'error'
+                    tool_trace.append({
+                        'tool': t_name,
+                        'server': tool_server_map.get(t_name, 'mcp'),
+                        'args': _summarize_args(parsed_args),
+                        'result_preview': out_str[:240],
+                        'status': status,
+                    })
+                    msgs.append({
+                        'role': 'tool',
+                        'tool_call_id': tc.id,
+                        'content': out_str[:12000],
+                    })
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f'[BriefMind Agent] OpenAI-compat fallback {spec.model_name} failed: {str(exc)[:140]}',
+                file=sys.stderr,
+            )
+            continue
+    return None
+
+
+async def run_langgraph_direct_agent(
+    *,
+    all_tools: list[Any],
+    tool_server_map: dict[str, str],
+    system_instruction: str,
+    message: str,
+    history: list[dict[str, str]] | None = None,
+    recursion_limit: int = 42,
+    temperature: float = 0.2,
+    preferred_model: str | None = None,
+) -> dict[str, Any]:
+    """Run a LangGraph ReAct agent directly against in-process tools (zero Windows stdio teardown crashes)
+    with automatic Gemini cascade and OpenAI-compatible (NVIDIA NIM) tool-calling failover.
+    """
+    clean_message = (message or '').strip()
+    if not clean_message or len(clean_message) > MAX_MESSAGE_LENGTH:
+        raise AIServiceError(
+            f'Message must be between 1 and {MAX_MESSAGE_LENGTH} characters.',
+            status_code=400,
+        )
+
+    (
+        AIMessage,
+        HumanMessage,
+        SystemMessage,
+        ToolMessage,
+        _load_mcp_tools,
+        create_react_agent,
+        _ClientSession,
+        _StdioServerParameters,
+        _stdio_client,
+    ) = _load_agent_modules()
+
+    formatted_hist = format_history(history)
+    messages: list[Any] = [SystemMessage(content=system_instruction)]
+    for role, content in formatted_hist:
+        messages.append(
+            HumanMessage(content=content) if role == 'user' else AIMessage(content=content)
+        )
+    messages.append(HumanMessage(content=clean_message))
+    initial_count = len(messages)
+
+    last_error: Exception | None = None
+    for model_name in candidate_models(preferred_model, auto_discover=True):
+        print(f'[BriefMind Agent] Invoking model {model_name} with {len(all_tools)} tools', file=sys.stderr)
+        try:
+            llm = create_chat_model(model_name, temperature=temperature)
+            agent = create_react_agent(llm, all_tools)
+            result = await asyncio.wait_for(
+                agent.ainvoke(
+                    {'messages': messages},
+                    config={'recursion_limit': recursion_limit},
+                ),
+                timeout=65.0,
+            )
+            answer, tool_trace = _extract_answer_and_trace(
+                result.get('messages', []),
+                initial_count,
+                tool_server_map,
+                AIMessage,
+                ToolMessage,
+            )
+            record_working_model(model_name)
+            return {
+                'answer': answer,
+                'tool_trace': tool_trace,
+                'model_used': model_name,
+            }
+        except asyncio.TimeoutError as exc:
+            last_error = exc
+            clear_failing_active_model(model_name)
+            print(
+                f'[BriefMind Agent] Model {model_name} timed out after 65s, cascading to next candidate...',
+                file=sys.stderr,
+            )
+            continue
+        except AIServiceError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            err_str = str(exc)
+            if (
+                is_rate_limit_error(err_str)
+                or is_transient_unavailable_error(err_str)
+                or is_model_unavailable_error(err_str)
+            ):
+                clear_failing_active_model(model_name)
+                print(
+                    f'[BriefMind Agent] Model {model_name} unavailable/busy, cascading: {err_str[:120]}',
+                    file=sys.stderr,
+                )
+                continue
+            raise AIServiceError(
+                f'Agentic AI request failed: {err_str[:300]}',
+                status_code=502,
+            ) from exc
+
+    oai_fallback = await _run_openai_compat_mcp_agent(
+        all_tools=all_tools,
+        tool_server_map=tool_server_map,
+        system_instruction=system_instruction,
+        formatted_history=formatted_hist,
+        clean_message=clean_message,
+        temperature=temperature,
+    )
+    if oai_fallback is not None:
+        return oai_fallback
+
+    detail = str(last_error)[:300] if last_error else 'All Gemini and fallback models failed'
+    status = 429 if is_rate_limit_error(detail) else 503 if is_transient_unavailable_error(detail) else 502
+    raise AIServiceError(f'Agentic AI request failed: {detail}', status_code=status)
+
+
 async def run_langgraph_mcp_agent(
     *,
     server_specs: dict[str, dict[str, Any]],
@@ -292,6 +552,7 @@ async def run_langgraph_mcp_agent(
                     or is_transient_unavailable_error(err_str)
                     or is_model_unavailable_error(err_str)
                 ):
+                    clear_failing_active_model(model_name)
                     print(
                         f'[BriefMind Agent] Model {model_name} unavailable/busy, cascading: {err_str[:120]}',
                         file=sys.stderr,
@@ -304,9 +565,20 @@ async def run_langgraph_mcp_agent(
                 break
 
         if captured_result is None and captured_error is None:
-            detail = str(last_error)[:300] if last_error else 'All Gemini fallback models failed'
-            status = 429 if is_rate_limit_error(detail) else 503 if is_transient_unavailable_error(detail) else 502
-            captured_error = AIServiceError(f'Agentic AI request failed: {detail}', status_code=status)
+            oai_fallback = await _run_openai_compat_mcp_agent(
+                all_tools=all_tools,
+                tool_server_map=tool_server_map,
+                system_instruction=system_instruction,
+                formatted_history=formatted_history,
+                clean_message=clean_message,
+                temperature=temperature,
+            )
+            if oai_fallback is not None:
+                captured_result = oai_fallback
+            else:
+                detail = str(last_error)[:300] if last_error else 'All Gemini and fallback models failed'
+                status = 429 if is_rate_limit_error(detail) else 503 if is_transient_unavailable_error(detail) else 502
+                captured_error = AIServiceError(f'Agentic AI request failed: {detail}', status_code=status)
 
     if captured_error is not None:
         raise captured_error
@@ -339,19 +611,21 @@ async def run_project_copilot_agent(
     message: str,
     history: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Run the BriefMind Intelligence Agent with read/write MCP access to the active project."""
+    """Run the BriefMind Intelligence Agent with read/write tool access to the active project."""
+    from .inprocess_mcp_tools import build_intelligence_tools
+
     scoped_prompt = (
         f'{BRIEF_COPILOT_SYSTEM_INSTRUCTION}\n'
         f'Active BriefMind Project ID: "{project_id}". '
         f'Inspect it first with `get_project_context(project_id="{project_id}")`.'
     )
-    return await run_langgraph_mcp_agent(
-        server_specs={
-            'briefmind-intelligence': briefmind_mcp_server_spec(
-                project_id=project_id,
-                mode='readwrite',
-            ),
-        },
+    tools, server_map = build_intelligence_tools(
+        default_project_id=project_id,
+        mode='readwrite',
+    )
+    return await run_langgraph_direct_agent(
+        all_tools=tools,
+        tool_server_map=server_map,
         system_instruction=scoped_prompt,
         message=message,
         history=history,

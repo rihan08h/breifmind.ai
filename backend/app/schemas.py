@@ -216,3 +216,8 @@ class CreateBriefVersionRequest(BaseModel):
 class StartPipelineRequest(BaseModel):
     execute_in_sandbox: bool = True
     max_repair_attempts: int = Field(default=2, ge=0, le=5)
+
+
+class InitBuildWorkspaceRequest(BaseModel):
+    linked_project_id: Optional[str] = None
+    title: Optional[str] = None

@@ -16,11 +16,14 @@ from .agent_orchestrator import (
     briefmind_mcp_server_spec,
     build_safe_subprocess_env,
     format_history,
+    run_langgraph_direct_agent,
     run_langgraph_mcp_agent,
 )
 from .gemini_client import AIServiceError, create_chat_model, get_primary_model
 
-PROJECTS_ROOT = Path(__file__).resolve().parent.parent / 'generated_projects'
+# Keep generated projects outside `backend/` so `uvicorn --reload` inside `backend/`
+# never restarts the FastAPI server mid-request when the coding agent writes `.py`/`.js` files.
+PROJECTS_ROOT = Path(__file__).resolve().parents[2] / 'generated_projects'
 load_dotenv(BACKEND_ROOT / '.env', override=False)
 
 MAX_FILES = 120
@@ -33,7 +36,7 @@ You are BriefMind Code Builder, an agentic software engineer integrated into Bri
 Build and modify complete, runnable web applications from the user's requests and verified BriefMind project briefs.
 
 You have access to:
-1. Code Workspace MCP tools (`list_project_files`, `read_project_file`, `write_project_file`, `delete_project_file`, `search_project_files`) scoped to this generated project.
+1. Code Workspace tools (`list_project_files`, `read_project_file`, `write_project_file`, `write_multiple_project_files`, `delete_project_file`, `search_project_files`) scoped to this generated project. Prefer `write_multiple_project_files` when scaffolding or updating multiple files at once so the entire project writes in a single fast step.
 2. BriefMind Intelligence MCP tools (`list_briefmind_projects`, `get_project_context`, `get_brief_sections`, `search_project_knowledge`) to read verified requirements, user roles, workflows, data entities, and 12-section Engineering Briefs.
 
 WORKFLOW RULES:
@@ -205,6 +208,8 @@ async def _invoke_agent(
     message: str,
     history: list[dict[str, str]],
 ) -> dict[str, Any] | str:
+    from .inprocess_mcp_tools import build_intelligence_tools, build_workspace_tools
+
     linked_project_id = getattr(workspace, 'linked_project_id', None)
     system_prompt = SYSTEM_INSTRUCTION
     if linked_project_id:
@@ -214,31 +219,20 @@ async def _invoke_agent(
             f'and `get_brief_sections(project_id="{linked_project_id}")`.'
         )
 
-    workspace_spec = {
-        'command': sys.executable,
-        'args': ['-m', 'app.coding_agent_mcp_server'],
-        'cwd': str(BACKEND_ROOT),
-        'env': build_safe_subprocess_env({
-            'BRIEFMIND_AGENT_PROJECT_ID': workspace.project_id,
-            'BRIEFMIND_AGENT_PROJECT_ROOT': str(workspace.root.parent),
-        }),
-    }
-    server_specs = {
-        'briefmind-code-workspace': workspace_spec,
-        'briefmind-intelligence': briefmind_mcp_server_spec(
-            project_id=linked_project_id,
-            mode='readonly',
-        ),
-    }
+    ws_tools, ws_map = build_workspace_tools(workspace)
+    intel_tools, intel_map = build_intelligence_tools(
+        default_project_id=linked_project_id,
+        mode='readonly',
+    )
     try:
-        return await run_langgraph_mcp_agent(
-            server_specs=server_specs,
+        return await run_langgraph_direct_agent(
+            all_tools=[*ws_tools, *intel_tools],
+            tool_server_map={**ws_map, **intel_map},
             system_instruction=system_prompt,
             message=message,
             history=history,
             recursion_limit=48,
             temperature=0.2,
-            preferred_model=MODEL,
         )
     except AIServiceError as exc:
         raise CodeAgentError(str(exc)) from exc

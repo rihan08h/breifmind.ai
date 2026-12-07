@@ -355,12 +355,32 @@ async def collect_diagnostics(force_mcp: bool = False) -> dict[str, Any]:
 
 
 async def run_model_probe(model: str | None = None) -> dict[str, Any]:
-    """Execute a real, minimal inference call to measure availability and latency."""
-    target = (model or '').strip() or candidate_models()[0]
+    """Execute a real, minimal inference call on Gemini or any configured router model (e.g. NVIDIA NIM)."""
+    target = (model or '').strip()
+    if target:
+        try:
+            from LLM import get_router
+
+            router = get_router()
+            matched = next(
+                (
+                    m
+                    for m in router.registry.configured_models()
+                    if m.id == target or m.model_name == target
+                ),
+                None,
+            )
+            if matched and matched.provider != 'gemini':
+                provider = router.registry.build_provider(matched.provider)
+                return await asyncio.to_thread(provider.probe, matched.model_name)
+        except Exception as exc:  # noqa: BLE001
+            return {'model': target, 'status': 'error', 'latency_ms': None, 'error': str(exc)[:300]}
+
+    resolved = target or candidate_models()[0]
     try:
-        return await asyncio.to_thread(probe_model_inference, target)
+        return await asyncio.to_thread(probe_model_inference, resolved)
     except AIServiceError as exc:
-        return {'model': target, 'status': 'error', 'latency_ms': None, 'error': str(exc)[:300]}
+        return {'model': resolved, 'status': 'error', 'latency_ms': None, 'error': str(exc)[:300]}
 
 
 async def list_model_catalogue() -> dict[str, Any]:
