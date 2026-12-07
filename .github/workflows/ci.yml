@@ -1,0 +1,46 @@
+name: BriefMind AI CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Run backend unit tests
+        working-directory: backend
+        run: |
+          python -m unittest discover -s tests -p "test_system_info.py" -v
+          python -m unittest discover -s tests -p "test_llm_and_codefolder.py" -v
+          python -m unittest discover -s tests -p "test_intelligence_and_auth.py" -v
+          python -m unittest discover -s tests -p "test_versions_and_pipeline.py" -v
+          python -m unittest discover -s tests -p "test_ai_interface.py" -v
+          python -m unittest discover -s tests -p "test_agentic_integration.py" -v
+
+  frontend-build-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Run frontend utility checks
+        run: |
+          node -e "import('./frontend/src/utils/evaluationLab.mjs').then(m => { const s = m.runGuardrailSuite(); if (s.passed !== s.total) process.exit(1); console.log('Guardrails:', s.passed + '/' + s.total); })"
+      - name: Build production bundle
+        working-directory: frontend
+        run: npm run build
