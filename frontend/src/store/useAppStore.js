@@ -1,19 +1,27 @@
 import { create } from 'zustand';
-import { persist, createJSONStorage } from 'zustand/middleware';
-import {
-  DEFAULT_12_SECTION_TEMPLATE,
-  INITIAL_PROJECTS,
-} from '../data/seedData';
+import { createJSONStorage, persist } from 'zustand/middleware';
 import {
   analyzePromptRemote,
   answerQuestionRemote,
   compileBriefRemote,
   createRequirementRemote,
   deleteProjectRemote,
+  fetchAgentStatus,
+  fetchCurrentUserRemote,
+  fetchProjectAgentMessages,
   fetchProjectById,
+  fetchProjectIntelligenceRemote,
   fetchProjects,
+  fetchSuggestedActionsRemote,
+  fetchSystemCapabilities,
   getBackendBaseUrl,
+  loginUserRemote,
+  registerUserRemote,
   resolveConflictRemote,
+  reviewRequirementRemote,
+  runProjectAgentRemote,
+  setAuthTokens,
+  updateProjectMetaRemote,
   updateRequirementRemote,
   updateSectionRemote,
 } from '../services/api';
@@ -32,107 +40,36 @@ const DEFAULT_PAGE_PREFS = {
   showSubpages: false,
 };
 
-function computeLocalClarity(project) {
-  const total = project.requirements.length;
-  if (total === 0) return 0;
-  const confirmed = project.requirements.filter(
-    (r) => r.status === 'CONFIRMED'
-  ).length;
-  const unresolvedConflicts = project.conflicts.filter((c) => !c.resolved).length;
-  const pct = Math.round((confirmed / total) * 100) - unresolvedConflicts * 15;
-  return Math.max(5, Math.min(100, pct));
+function getErrorMessage(error) {
+  return (
+    error?.response?.data?.detail ||
+    error?.message ||
+    'The backend request failed.'
+  );
 }
 
-function createOfflineProject(prompt, title, domainHint, pmOwner, engLead) {
-  const lower = prompt.toLowerCase();
-  const domain =
-    domainHint ||
-    (lower.includes('food') || lower.includes('restaurant')
-      ? 'Food Delivery'
-      : lower.includes('shop') || lower.includes('cart') || lower.includes('ecommerce')
-      ? 'E-Commerce'
-      : 'SaaS Web App');
-  const id = `local-${Date.now()}`;
-  const today = new Date().toISOString().slice(0, 10);
-  const req1 = {
-    id: `req-${Date.now()}-1`,
-    code: 'CONF-1',
-    category: 'Core Workflow',
-    statement: `Primary intake scope: "${prompt.trim()}"`,
-    rationale: 'Explicitly stated in client intake prompt.',
-    status: 'CONFIRMED',
-    provenance: 'Client Stated',
-    source_turn: 1,
-    is_blocker: false,
-    approved: true,
-  };
-  const req2 = {
-    id: `req-${Date.now()}-2`,
-    code: 'GAP-1',
-    category: 'Authentication',
-    statement: 'User authentication & role access method not specified.',
-    rationale: 'Domain blueprint blocker (offline fallback).',
-    status: 'MISSING',
-    provenance: 'Unresolved Gap',
-    source_turn: 1,
-    is_blocker: true,
-    approved: false,
-  };
-  const req3 = {
-    id: `req-${Date.now()}-3`,
-    code: 'ASM-1',
-    category: 'Admin Controls',
-    statement: 'Admin moderation & reporting portal.',
-    rationale: 'AI Assumption — verify in Validation Gate.',
-    status: 'UNVERIFIED',
-    provenance: 'AI Assumption',
-    source_turn: 1,
-    is_blocker: false,
-    approved: false,
-  };
-  const proj = {
-    id,
-    title: title || `${domain} Project Brief`,
-    domain,
-    original_prompt: prompt.trim(),
-    pm_owner: pmOwner || '@Paula',
-    eng_lead: engLead || '@Edward',
-    stage: 'INTERVIEW',
-    clarity_score: 33,
-    turn_count: 1,
-    created_at: today,
-    updated_at: today,
-    requirements: [req1, req2, req3],
-    questions: [
-      {
-        id: `q-${Date.now()}`,
-        target_req_id: req2.id,
-        category: 'Authentication',
-        prompt: 'How should users sign in and access the platform?',
-        options: [
-          'Email & Password only',
-          'Google OAuth + Email/Password',
-          'Public Guest Checkout + Optional Account',
-          'Private Invite-Only Access',
-        ],
-        allow_custom: true,
-        answered: false,
-        selected_option: null,
-      },
-    ],
-    conflicts: [],
-    sections: [],
-  };
-  proj.clarity_score = computeLocalClarity(proj);
-  return proj;
+function throwBackendError(error, set) {
+  set({
+    backendStatus: error?.response ? 'online' : 'offline',
+    backendError: getErrorMessage(error),
+  });
+  throw error;
 }
 
 export const useAppStore = create(
   persist(
     (set, get) => ({
-      projects: INITIAL_PROJECTS,
-      activeProjectId: INITIAL_PROJECTS[0].id,
-      backendStatus: 'unknown', // 'online' | 'offline' | 'unknown'
+      projects: [],
+      activeProjectId: null,
+      agentMessagesByProject: {},
+      suggestedActionsByProject: {},
+      intelligenceByProject: {},
+      currentUser: null,
+      agentStatus: null,
+      capabilities: null,
+      backendStatus: 'unknown',
+      backendError: '',
+      isLoadingProjects: true,
       apiBaseUrl: getBackendBaseUrl(),
       pagePrefs: DEFAULT_PAGE_PREFS,
 
@@ -141,7 +78,7 @@ export const useAppStore = create(
       setApiBaseUrl: (url) => {
         const clean = url.trim().replace(/\/$/, '');
         localStorage.setItem('lumiq_api_base_url', clean);
-        set({ apiBaseUrl: clean });
+        set({ apiBaseUrl: clean, backendError: '' });
       },
 
       updatePagePrefs: (patch) =>
@@ -151,338 +88,325 @@ export const useAppStore = create(
 
       upsertProject: (project) =>
         set((state) => {
-          const exists = state.projects.some((p) => p.id === project.id);
+          const exists = state.projects.some((item) => item.id === project.id);
           return {
             projects: exists
-              ? state.projects.map((p) => (p.id === project.id ? project : p))
+              ? state.projects.map((item) =>
+                  item.id === project.id ? project : item
+                )
               : [project, ...state.projects],
             activeProjectId: project.id,
+            backendStatus: 'online',
+            backendError: '',
           };
         }),
 
-      syncProjectsFromBackend: async () => {
+      loadCurrentUser: async () => {
+        if (!localStorage.getItem('briefmind_access_token')) {
+          set({ currentUser: null });
+          return null;
+        }
         try {
-          const summaries = await fetchProjects();
-          if (Array.isArray(summaries) && summaries.length > 0) {
-            const fullRecords = await Promise.all(
-              summaries.map((s) => fetchProjectById(s.id))
-            );
-            set((state) => {
-              const remoteIds = new Set(fullRecords.map((r) => r.id));
-              const localOnly = state.projects.filter(
-                (p) => !remoteIds.has(p.id)
-              );
-              return {
-                projects: [...fullRecords, ...localOnly],
-                backendStatus: 'online',
-              };
-            });
-          } else {
-            set({ backendStatus: 'online' });
-          }
+          const user = await fetchCurrentUserRemote();
+          set({ currentUser: user });
+          return user;
         } catch {
-          set({ backendStatus: 'offline' });
+          setAuthTokens(null, null);
+          set({ currentUser: null });
+          return null;
         }
       },
 
-      analyzePrompt: async ({ prompt, title, domainHint, pmOwner, engLead }) => {
+      loginUser: async (credentials) => {
+        const res = await loginUserRemote(credentials);
+        setAuthTokens(res.access_token, res.refresh_token);
+        set({ currentUser: res.user });
+        return res.user;
+      },
+
+      registerUser: async (payload) => {
+        const res = await registerUserRemote(payload);
+        setAuthTokens(res.access_token, res.refresh_token);
+        set({ currentUser: res.user });
+        return res.user;
+      },
+
+      logoutUser: () => {
+        setAuthTokens(null, null);
+        set({ currentUser: null });
+      },
+
+      loadProjectIntelligence: async (projectId) => {
+        if (!projectId) return null;
         try {
-          const remoteProject = await analyzePromptRemote({
-            prompt,
-            title,
-            domainHint,
-            pmOwner,
-            engLead,
-          });
-          set({ backendStatus: 'online' });
-          get().upsertProject(remoteProject);
-          return { project: remoteProject, mode: 'backend' };
+          const intel = await fetchProjectIntelligenceRemote(projectId);
+          set((state) => ({
+            intelligenceByProject: {
+              ...state.intelligenceByProject,
+              [projectId]: intel,
+            },
+          }));
+          return intel;
         } catch {
-          set({ backendStatus: 'offline' });
-          const localProject = createOfflineProject(
-            prompt,
-            title,
-            domainHint,
-            pmOwner,
-            engLead
+          return null;
+        }
+      },
+
+      reviewRequirement: async (projectId, reqId, decision, note = '') => {
+        try {
+          const res = await reviewRequirementRemote(projectId, reqId, decision, note);
+          if (res.project) get().upsertProject(res.project);
+          if (res.intelligence) {
+            set((state) => ({
+              intelligenceByProject: {
+                ...state.intelligenceByProject,
+                [projectId]: res.intelligence,
+              },
+            }));
+          }
+          return res;
+        } catch (error) {
+          throwBackendError(error, set);
+        }
+      },
+
+      loadCapabilities: async () => {
+        try {
+          const capabilities = await fetchSystemCapabilities();
+          set({ capabilities, backendStatus: 'online', backendError: '' });
+          return capabilities;
+        } catch (error) {
+          throwBackendError(error, set);
+        }
+      },
+
+      loadSuggestedActions: async (projectId) => {
+        if (!projectId) return [];
+        try {
+          const res = await fetchSuggestedActionsRemote(projectId);
+          const actions = Array.isArray(res?.actions) ? res.actions : [];
+          set((state) => ({
+            suggestedActionsByProject: {
+              ...state.suggestedActionsByProject,
+              [projectId]: actions,
+            },
+          }));
+          return actions;
+        } catch {
+          return [];
+        }
+      },
+
+      loadAgentStatus: async () => {
+        try {
+          const status = await fetchAgentStatus();
+          set({ agentStatus: status, backendStatus: 'online', backendError: '' });
+          return status;
+        } catch (error) {
+          throwBackendError(error, set);
+        }
+      },
+
+      loadProjectAgentMessages: async (projectId) => {
+        if (!projectId) return [];
+        try {
+          const messages = await fetchProjectAgentMessages(projectId);
+          set((state) => ({
+            agentMessagesByProject: {
+              ...state.agentMessagesByProject,
+              [projectId]: messages,
+            },
+          }));
+          return messages;
+        } catch {
+          return [];
+        }
+      },
+
+      runProjectAgent: async (projectId, message) => {
+        const existingMessages = get().agentMessagesByProject[projectId] || [];
+        const history = existingMessages.slice(-16).map((m) => ({
+          role: m.role,
+          content: m.content,
+        }));
+        try {
+          const result = await runProjectAgentRemote(projectId, message, history);
+          if (result.project) {
+            get().upsertProject(result.project);
+          }
+          set((state) => ({
+            agentMessagesByProject: {
+              ...state.agentMessagesByProject,
+              [projectId]: result.messages || [],
+            },
+            backendStatus: 'online',
+            backendError: '',
+          }));
+          return result;
+        } catch (error) {
+          throwBackendError(error, set);
+        }
+      },
+
+      syncProjectsFromBackend: async () => {
+        set({ isLoadingProjects: true, backendError: '' });
+        try {
+          const summaries = await fetchProjects();
+          const projects = await Promise.all(
+            summaries.map((summary) => fetchProjectById(summary.id))
           );
-          get().upsertProject(localProject);
-          return { project: localProject, mode: 'localStorage' };
+          const currentId = get().activeProjectId;
+          set({
+            projects,
+            activeProjectId: projects.some((project) => project.id === currentId)
+              ? currentId
+              : projects[0]?.id || null,
+            backendStatus: 'online',
+            backendError: '',
+            isLoadingProjects: false,
+          });
+          return projects;
+        } catch (error) {
+          set({
+            backendStatus: error?.response ? 'online' : 'offline',
+            backendError: getErrorMessage(error),
+            isLoadingProjects: false,
+          });
+          throw error;
+        }
+      },
+
+      analyzePrompt: async (payload) => {
+        try {
+          const project = await analyzePromptRemote(payload);
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
         }
       },
 
       answerQuestion: async (projectId, questionId, answer) => {
-        const current = get().projects.find((p) => p.id === projectId);
-        if (!current) return null;
-
         try {
-          if (!projectId.startsWith('local-') && !projectId.startsWith('demo-')) {
-            const updated = await answerQuestionRemote(
-              projectId,
-              questionId,
-              answer
-            );
-            set({ backendStatus: 'online' });
-            get().upsertProject(updated);
-            return updated;
-          }
-        } catch {
-          set({ backendStatus: 'offline' });
+          const project = await answerQuestionRemote(projectId, questionId, answer);
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
         }
-
-        // Local state machine fallback
-        const q = current.questions.find((item) => item.id === questionId);
-        if (!q) return current;
-        const nextTurn = current.turn_count + 1;
-        const updatedQuestions = current.questions.map((item) =>
-          item.id === questionId
-            ? { ...item, answered: true, selected_option: answer }
-            : item
-        );
-        const updatedReqs = current.requirements.map((r) =>
-          r.id === q.target_req_id
-            ? {
-                ...r,
-                statement: `${q.category}: ${answer}`,
-                status: 'CONFIRMED',
-                provenance: 'Clarified in Q&A',
-                source_turn: nextTurn,
-                is_blocker: false,
-                approved: true,
-              }
-            : r
-        );
-        const nextProject = {
-          ...current,
-          turn_count: nextTurn,
-          questions: updatedQuestions,
-          requirements: updatedReqs,
-          stage: updatedQuestions.every((item) => item.answered)
-            ? 'VALIDATION'
-            : 'INTERVIEW',
-          updated_at: new Date().toISOString().slice(0, 10),
-        };
-        nextProject.clarity_score = computeLocalClarity(nextProject);
-        get().upsertProject(nextProject);
-        return nextProject;
       },
 
       updateRequirement: async (projectId, reqId, patch) => {
-        const current = get().projects.find((p) => p.id === projectId);
-        if (!current) return null;
-
         try {
-          if (!projectId.startsWith('local-') && !projectId.startsWith('demo-')) {
-            const updated = await updateRequirementRemote(projectId, reqId, patch);
-            set({ backendStatus: 'online' });
-            get().upsertProject(updated);
-            return updated;
-          }
-        } catch {
-          set({ backendStatus: 'offline' });
+          const project = await updateRequirementRemote(projectId, reqId, patch);
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
         }
-
-        const updatedReqs = current.requirements.map((r) => {
-          if (r.id !== reqId) return r;
-          const merged = { ...r, ...patch };
-          if (patch.approved && (merged.status === 'UNVERIFIED' || merged.status === 'MISSING')) {
-            merged.status = 'CONFIRMED';
-            merged.is_blocker = false;
-          }
-          return merged;
-        });
-        const nextProject = {
-          ...current,
-          requirements: updatedReqs,
-          updated_at: new Date().toISOString().slice(0, 10),
-        };
-        nextProject.clarity_score = computeLocalClarity(nextProject);
-        get().upsertProject(nextProject);
-        return nextProject;
       },
 
       addRequirement: async (projectId, payload) => {
-        const current = get().projects.find((p) => p.id === projectId);
-        if (!current) return null;
-
         try {
-          if (!projectId.startsWith('local-') && !projectId.startsWith('demo-')) {
-            const updated = await createRequirementRemote(projectId, payload);
-            set({ backendStatus: 'online' });
-            get().upsertProject(updated);
-            return updated;
-          }
-        } catch {
-          set({ backendStatus: 'offline' });
+          const project = await createRequirementRemote(projectId, payload);
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
         }
-
-        const newReq = {
-          id: `req-${Date.now()}`,
-          code: payload.code || `REQ-${current.requirements.length + 1}`,
-          category: payload.category || 'Functional',
-          statement: payload.statement,
-          rationale: payload.rationale || '',
-          status: payload.status || 'CONFIRMED',
-          provenance:
-            payload.status === 'CONFIRMED' ? 'Client Stated' : 'Unresolved Gap',
-          source_turn: current.turn_count,
-          is_blocker: Boolean(payload.is_blocker),
-          approved: payload.status === 'CONFIRMED',
-        };
-        const nextProject = {
-          ...current,
-          requirements: [...current.requirements, newReq],
-        };
-        nextProject.clarity_score = computeLocalClarity(nextProject);
-        get().upsertProject(nextProject);
-        return nextProject;
       },
 
-      resolveConflict: async (projectId, conflictId, resolutionChoice, keepStatement) => {
-        const current = get().projects.find((p) => p.id === projectId);
-        if (!current) return null;
-
+      resolveConflict: async (
+        projectId,
+        conflictId,
+        resolutionChoice,
+        keepStatement
+      ) => {
         try {
-          if (!projectId.startsWith('local-') && !projectId.startsWith('demo-')) {
-            const updated = await resolveConflictRemote(
-              projectId,
-              conflictId,
-              resolutionChoice,
-              keepStatement
-            );
-            set({ backendStatus: 'online' });
-            get().upsertProject(updated);
-            return updated;
-          }
-        } catch {
-          set({ backendStatus: 'offline' });
+          const project = await resolveConflictRemote(
+            projectId,
+            conflictId,
+            resolutionChoice,
+            keepStatement
+          );
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
         }
-
-        const conflict = current.conflicts.find((c) => c.id === conflictId);
-        if (!conflict) return current;
-
-        const nextProject = {
-          ...current,
-          conflicts: current.conflicts.map((c) =>
-            c.id === conflictId
-              ? { ...c, resolved: true, resolution_choice: resolutionChoice }
-              : c
-          ),
-          requirements: current.requirements.map((r) =>
-            (r.id === conflict.node_a_id || r.id === conflict.node_b_id) &&
-            r.status === 'CONFLICT'
-              ? {
-                  ...r,
-                  status: 'CONFIRMED',
-                  approved: true,
-                  is_blocker: false,
-                  statement: keepStatement || r.statement,
-                }
-              : r
-          ),
-        };
-        nextProject.clarity_score = computeLocalClarity(nextProject);
-        get().upsertProject(nextProject);
-        return nextProject;
       },
 
       compileBrief: async (projectId, allowOpenGaps = true) => {
-        const current = get().projects.find((p) => p.id === projectId);
-        if (!current) return null;
-
         try {
-          if (!projectId.startsWith('local-') && !projectId.startsWith('demo-')) {
-            const updated = await compileBriefRemote(projectId, allowOpenGaps);
-            set({ backendStatus: 'online' });
-            get().upsertProject(updated);
-            return updated;
-          }
-        } catch (err) {
-          if (err?.response?.status === 400) {
-            throw new Error(err.response.data?.detail || 'Validation gate blocked compile');
-          }
-          set({ backendStatus: 'offline' });
+          const project = await compileBriefRemote(projectId, allowOpenGaps);
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
         }
-
-        const unresolved = current.conflicts.filter((c) => !c.resolved);
-        if (unresolved.length > 0) {
-          throw new Error(
-            'Resolve all requirement conflicts before compiling the verified brief.'
-          );
-        }
-
-        const nextProject = {
-          ...current,
-          stage: 'COMPILED',
-          sections: DEFAULT_12_SECTION_TEMPLATE(current),
-          updated_at: new Date().toISOString().slice(0, 10),
-        };
-        nextProject.clarity_score = computeLocalClarity(nextProject);
-        get().upsertProject(nextProject);
-        return nextProject;
       },
 
       updateSectionContent: async (projectId, sectionKey, content) => {
-        const current = get().projects.find((p) => p.id === projectId);
-        if (!current) return;
-
-        const nextProject = {
-          ...current,
-          sections: current.sections.map((s) =>
-            s.key === sectionKey ? { ...s, content } : s
-          ),
-          updated_at: new Date().toISOString().slice(0, 10),
-        };
-        get().upsertProject(nextProject);
-
-        if (!projectId.startsWith('local-') && !projectId.startsWith('demo-')) {
-          try {
-            await updateSectionRemote(projectId, sectionKey, content);
-          } catch {
-            // Keep local edit persisted in LocalStorage
-          }
+        try {
+          const project = await updateSectionRemote(
+            projectId,
+            sectionKey,
+            content
+          );
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
         }
       },
 
-      updateProjectMeta: (projectId, patch) => {
-        set((state) => ({
-          projects: state.projects.map((p) =>
-            p.id === projectId ? { ...p, ...patch } : p
-          ),
-        }));
+      updateProjectMeta: async (projectId, patch) => {
+        try {
+          const project = await updateProjectMetaRemote(projectId, patch);
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
+        }
       },
 
       deleteProject: async (projectId) => {
-        if (!projectId.startsWith('local-') && !projectId.startsWith('demo-')) {
-          try {
-            await deleteProjectRemote(projectId);
-          } catch {
-            // ignore network error on delete
-          }
+        try {
+          await deleteProjectRemote(projectId);
+          set((state) => {
+            const projects = state.projects.filter(
+              (project) => project.id !== projectId
+            );
+            const nextAgentMessages = { ...state.agentMessagesByProject };
+            delete nextAgentMessages[projectId];
+            return {
+              projects,
+              agentMessagesByProject: nextAgentMessages,
+              activeProjectId:
+                state.activeProjectId === projectId
+                  ? projects[0]?.id || null
+                  : state.activeProjectId,
+              backendStatus: 'online',
+              backendError: '',
+            };
+          });
+        } catch (error) {
+          throwBackendError(error, set);
         }
-        set((state) => {
-          const remaining = state.projects.filter((p) => p.id !== projectId);
-          return {
-            projects: remaining,
-            activeProjectId:
-              state.activeProjectId === projectId
-                ? remaining[0]?.id || null
-                : state.activeProjectId,
-          };
-        });
-      },
-
-      resetWorkspace: () => {
-        set({
-          projects: INITIAL_PROJECTS,
-          activeProjectId: INITIAL_PROJECTS[0].id,
-          pagePrefs: DEFAULT_PAGE_PREFS,
-        });
       },
     }),
     {
       name: 'briefmind-workspace-storage',
+      version: 1,
       storage: createJSONStorage(() => localStorage),
+      partialize: (state) => ({
+        apiBaseUrl: state.apiBaseUrl,
+        pagePrefs: state.pagePrefs,
+      }),
+      migrate: (persistedState) => ({
+        apiBaseUrl: persistedState?.apiBaseUrl || getBackendBaseUrl(),
+        pagePrefs: persistedState?.pagePrefs || DEFAULT_PAGE_PREFS,
+      }),
     }
   )
 );

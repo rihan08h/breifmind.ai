@@ -10,23 +10,34 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 
-const STAGES = ['ALL', 'INTAKE', 'INTERVIEW', 'VALIDATION', 'COMPILED'];
-
-const STAGE_STEP_INDEX = {
-  INTAKE: 1,
-  INTERVIEW: 2,
-  VALIDATION: 4,
-  COMPILED: 5,
-};
-
 export default function ProjectsPage() {
   const navigate = useNavigate();
   const {
     projects,
+    capabilities,
     analyzePrompt,
     setActiveProjectId,
     deleteProject,
+    backendError,
+    isLoadingProjects,
   } = useAppStore();
+
+  const stages = useMemo(() => {
+    const fromApi = (capabilities?.workflow_stages || []).map((s) => s.key);
+    const dynamic =
+      fromApi.length > 0
+        ? fromApi
+        : Array.from(new Set(projects.map((p) => p.stage).filter(Boolean)));
+    return ['ALL', ...dynamic];
+  }, [capabilities, projects]);
+
+  const stageStepMap = useMemo(() => {
+    const map = {};
+    (capabilities?.workflow_stages || []).forEach((s) => {
+      map[s.key] = { order: s.order, total: s.total };
+    });
+    return map;
+  }, [capabilities]);
 
   const [query, setQuery] = useState('');
   const [stageFilter, setStageFilter] = useState('ALL');
@@ -35,9 +46,10 @@ export default function ProjectsPage() {
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
   const [domainHint, setDomainHint] = useState('');
-  const [pmOwner, setPmOwner] = useState('@Paula');
-  const [engLead, setEngLead] = useState('@Edward');
+  const [pmOwner, setPmOwner] = useState('');
+  const [engLead, setEngLead] = useState('');
   const [creating, setCreating] = useState(false);
+  const [requestError, setRequestError] = useState('');
 
   const filteredProjects = useMemo(() => {
     return projects.filter((p) => {
@@ -56,6 +68,7 @@ export default function ProjectsPage() {
     e.preventDefault();
     if (!prompt.trim() || creating) return;
     setCreating(true);
+    setRequestError('');
     try {
       await analyzePrompt({
         prompt: prompt.trim(),
@@ -69,6 +82,8 @@ export default function ProjectsPage() {
       setDomainHint('');
       setModalOpen(false);
       navigate('/');
+    } catch (error) {
+      setRequestError(error?.response?.data?.detail || error.message);
     } finally {
       setCreating(false);
     }
@@ -92,6 +107,17 @@ export default function ProjectsPage() {
           </button>
         </div>
 
+        {backendError && (
+          <p role="alert" className="mt-4 rounded-xl bg-rose-50 px-4 py-3 text-xs text-rose-700">
+            Backend error: {backendError}
+          </p>
+        )}
+        {requestError && (
+          <p role="alert" className="mt-4 rounded-xl bg-rose-50 px-4 py-3 text-xs text-rose-700">
+            {requestError}
+          </p>
+        )}
+
         <div className="flex items-center gap-3">
           <div className="relative w-64">
             <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#8C96AA]" />
@@ -108,7 +134,7 @@ export default function ProjectsPage() {
 
       {/* Stage Filters */}
       <div className="mt-5 flex flex-wrap gap-2">
-        {STAGES.map((st) => (
+        {stages.map((st) => (
           <button
             key={st}
             type="button"
@@ -125,6 +151,15 @@ export default function ProjectsPage() {
       </div>
 
       {/* 4-Column Project Grid */}
+      {isLoadingProjects && projects.length === 0 ? (
+        <p className="mt-8 text-sm text-[#647087]">Loading projects from the backend...</p>
+      ) : filteredProjects.length === 0 ? (
+        <p className="mt-8 rounded-xl border border-dashed border-[#DDE2EE] bg-white p-8 text-center text-sm text-[#647087]">
+          {projects.length === 0
+            ? 'No projects yet. Create a brief to start a real AI discovery session.'
+            : 'No projects match these filters.'}
+        </p>
+      ) : (
       <div className="mt-6 grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {filteredProjects.map((project, index) => {
           const confirmed = project.requirements.filter(
@@ -133,7 +168,9 @@ export default function ProjectsPage() {
           const missing = project.requirements.filter(
             (r) => r.status === 'MISSING'
           ).length;
-          const stepNum = STAGE_STEP_INDEX[project.stage] || 2;
+          const stageMeta = stageStepMap[project.stage] || { order: 1, total: 4 };
+          const stepNum = stageMeta.order;
+          const totalSteps = stageMeta.total;
 
           return (
             <motion.div
@@ -163,7 +200,9 @@ export default function ProjectsPage() {
                       title="Delete project"
                       onClick={(e) => {
                         e.stopPropagation();
-                        deleteProject(project.id);
+                        deleteProject(project.id).catch((error) =>
+                          setRequestError(error?.response?.data?.detail || error.message)
+                        );
                       }}
                       className="rounded-lg p-1 text-[#8C96AA] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-rose-50 hover:text-rose-600"
                     >
@@ -197,19 +236,26 @@ export default function ProjectsPage() {
                   <span className="text-[11px] font-medium text-[#647087]">
                     Stage
                   </span>
-                  <div className="grid flex-1 grid-cols-5 gap-1">
-                    {[1, 2, 3, 4, 5].map((step) => (
-                      <span
-                        key={step}
-                        className={`h-1.5 rounded-full ${
-                          step <= stepNum
-                            ? step <= 3
-                              ? 'bg-[#405CF5]'
-                              : 'bg-[#8B7CF6]'
-                            : 'bg-[#E7EAF2]'
-                        }`}
-                      />
-                    ))}
+                  <div
+                    className="grid flex-1 gap-1"
+                    style={{
+                      gridTemplateColumns: `repeat(${totalSteps}, minmax(0, 1fr))`,
+                    }}
+                  >
+                    {Array.from({ length: totalSteps }, (_, idx) => idx + 1).map(
+                      (step) => (
+                        <span
+                          key={step}
+                          className={`h-1.5 rounded-full ${
+                            step <= stepNum
+                              ? step < totalSteps
+                                ? 'bg-[#405CF5]'
+                                : 'bg-[#8B7CF6]'
+                              : 'bg-[#E7EAF2]'
+                          }`}
+                        />
+                      )
+                    )}
                   </div>
                 </div>
               </div>
@@ -217,6 +263,7 @@ export default function ProjectsPage() {
           );
         })}
       </div>
+      )}
 
       {/* Create Project Modal */}
       <AnimatePresence>
@@ -281,16 +328,13 @@ export default function ProjectsPage() {
                   <label className="mb-1 block text-xs font-medium text-[#4D5871]">
                     Domain Hint
                   </label>
-                  <select
+                  <input
+                    type="text"
                     value={domainHint}
                     onChange={(e) => setDomainHint(e.target.value)}
+                    placeholder="Optional; let the agent infer it"
                     className="w-full rounded-xl border border-[#E7EAF2] bg-[#F8F9FC] px-3 py-2 text-xs focus:outline-none"
-                  >
-                    <option value="">Auto-detect</option>
-                    <option value="Food Delivery">Food Delivery</option>
-                    <option value="E-Commerce">E-Commerce</option>
-                    <option value="SaaS Web App">SaaS Web App</option>
-                  </select>
+                  />
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
@@ -302,6 +346,7 @@ export default function ProjectsPage() {
                       type="text"
                       value={pmOwner}
                       onChange={(e) => setPmOwner(e.target.value)}
+                      placeholder="Optional"
                       className="w-full rounded-xl border border-[#E7EAF2] bg-[#F8F9FC] px-3 py-2 text-xs focus:outline-none"
                     />
                   </div>
@@ -313,6 +358,7 @@ export default function ProjectsPage() {
                       type="text"
                       value={engLead}
                       onChange={(e) => setEngLead(e.target.value)}
+                      placeholder="Optional"
                       className="w-full rounded-xl border border-[#E7EAF2] bg-[#F8F9FC] px-3 py-2 text-xs focus:outline-none"
                     />
                   </div>

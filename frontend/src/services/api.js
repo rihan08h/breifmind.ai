@@ -19,12 +19,193 @@ export const apiClient = axios.create({
 
 apiClient.interceptors.request.use((config) => {
   config.baseURL = getBackendBaseUrl();
+  const token = localStorage.getItem('briefmind_access_token');
+  if (token) {
+    config.headers = config.headers || {};
+    config.headers.Authorization = `Bearer ${token}`;
+  }
   return config;
 });
+
+export function setAuthTokens(accessToken, refreshToken) {
+  if (accessToken) localStorage.setItem('briefmind_access_token', accessToken);
+  else localStorage.removeItem('briefmind_access_token');
+  if (refreshToken) localStorage.setItem('briefmind_refresh_token', refreshToken);
+  else localStorage.removeItem('briefmind_refresh_token');
+}
+
+export async function registerUserRemote({ email, name, password, role = 'pm' }) {
+  const res = await apiClient.post('/api/auth/register', { email, name, password, role });
+  return res.data;
+}
+
+export async function loginUserRemote({ email, password }) {
+  const res = await apiClient.post('/api/auth/login', { email, password });
+  return res.data;
+}
+
+export async function fetchCurrentUserRemote() {
+  const res = await apiClient.get('/api/auth/me');
+  return res.data;
+}
+
+export async function fetchProjectIntelligenceRemote(projectId) {
+  const res = await apiClient.get(
+    `/api/projects/${encodeURIComponent(projectId)}/intelligence`
+  );
+  return res.data;
+}
+
+export async function reviewRequirementRemote(projectId, reqId, decision, note = '') {
+  const res = await apiClient.post(
+    `/api/projects/${encodeURIComponent(projectId)}/requirements/${encodeURIComponent(reqId)}/review`,
+    { decision, note }
+  );
+  return res.data;
+}
+
+function encodeFilePath(filePath) {
+  return filePath
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
 
 export async function checkBackendHealth() {
   const res = await apiClient.get('/api/health');
   return res.data;
+}
+
+export async function fetchSystemCapabilities() {
+  const res = await apiClient.get('/api/system/capabilities');
+  return res.data;
+}
+
+export async function fetchSystemDiagnostics(refresh = false) {
+  const res = await apiClient.get('/api/system/diagnostics', {
+    params: refresh ? { refresh: true } : {},
+    timeout: 35000,
+  });
+  return res.data;
+}
+
+export async function probeMcpServersRemote(refresh = true) {
+  const res = await apiClient.get('/api/system/mcp', {
+    params: { refresh },
+    timeout: 35000,
+  });
+  return res.data;
+}
+
+export async function fetchAvailableModelsRemote() {
+  const res = await apiClient.get('/api/system/models', { timeout: 20000 });
+  return res.data;
+}
+
+export async function probeModelInferenceRemote(model = null) {
+  const res = await apiClient.post(
+    '/api/system/models/probe',
+    { model: model || null },
+    { timeout: 30000 }
+  );
+  return res.data;
+}
+
+export async function fetchSuggestedActionsRemote(projectId) {
+  const res = await apiClient.get(
+    `/api/projects/${encodeURIComponent(projectId)}/suggested-actions`
+  );
+  return res.data;
+}
+
+export async function fetchAgentStatus() {
+  const res = await apiClient.get('/api/agent/status');
+  return res.data;
+}
+
+export async function searchProjectKnowledgeRemote(query, projectId = null) {
+  const res = await apiClient.get('/api/agent/search', {
+    params: { q: query, ...(projectId ? { project_id: projectId } : {}) },
+  });
+  return res.data;
+}
+
+export async function fetchProjectAgentMessages(projectId) {
+  const res = await apiClient.get(`/api/projects/${projectId}/agent/messages`);
+  return res.data;
+}
+
+export async function runProjectAgentRemote(projectId, message, history = []) {
+  const res = await apiClient.post(
+    `/api/projects/${projectId}/agent`,
+    { message, history },
+    { timeout: 150000 }
+  );
+  return res.data;
+}
+
+export async function buildFromBriefRemote(projectId, { message = null, buildId = null } = {}) {
+  const res = await apiClient.post(
+    `/api/projects/${projectId}/build`,
+    { message: message || null, build_id: buildId || null },
+    { timeout: 180000 }
+  );
+  return res.data;
+}
+
+export async function chatWithCodeAgentRemote({
+  message,
+  projectId,
+  linkedProjectId,
+  history,
+}) {
+  const res = await apiClient.post(
+    '/api/agent/chat',
+    {
+      message,
+      project_id: projectId || null,
+      linked_project_id: linkedProjectId || null,
+      history: history || [],
+    },
+    { timeout: 180000 }
+  );
+  return res.data;
+}
+
+export async function fetchAgentBuilds(linkedProjectId = null) {
+  const res = await apiClient.get('/api/agent/builds', {
+    params: linkedProjectId ? { linked_project_id: linkedProjectId } : {},
+  });
+  return res.data;
+}
+
+export async function fetchAgentBuildById(buildId) {
+  const res = await apiClient.get(`/api/agent/builds/${encodeURIComponent(buildId)}`);
+  return res.data;
+}
+
+export async function deleteAgentBuildRemote(buildId) {
+  const res = await apiClient.delete(`/api/agent/builds/${encodeURIComponent(buildId)}`);
+  return res.data;
+}
+
+export async function readGeneratedFileRemote(buildId, filePath) {
+  const res = await apiClient.get(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/files/${encodeFilePath(filePath)}`
+  );
+  return res.data;
+}
+
+export async function writeGeneratedFileRemote(buildId, filePath, content) {
+  const res = await apiClient.put(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/files/${encodeFilePath(filePath)}`,
+    { content }
+  );
+  return res.data;
+}
+
+export function getAgentProjectZipUrl(projectId) {
+  return `${getBackendBaseUrl()}/api/agent/projects/${encodeURIComponent(projectId)}/download`;
 }
 
 export async function fetchProjects() {
@@ -41,16 +222,20 @@ export async function analyzePromptRemote({
   prompt,
   title,
   domainHint,
-  pmOwner = '@Paula',
-  engLead = '@Edward',
+  pmOwner,
+  engLead,
 }) {
-  const res = await apiClient.post('/api/projects/analyze', {
-    prompt,
-    title: title || null,
-    domain_hint: domainHint || null,
-    pm_owner: pmOwner,
-    eng_lead: engLead,
-  });
+  const res = await apiClient.post(
+    '/api/projects/analyze',
+    {
+      prompt,
+      title: title || null,
+      domain_hint: domainHint || null,
+      pm_owner: pmOwner,
+      eng_lead: engLead,
+    },
+    { timeout: 120000 }
+  );
   return res.data;
 }
 
@@ -60,10 +245,14 @@ export async function deleteProjectRemote(projectId) {
 }
 
 export async function answerQuestionRemote(projectId, questionId, answer) {
-  const res = await apiClient.post(`/api/projects/${projectId}/answer`, {
-    question_id: questionId,
-    answer,
-  });
+  const res = await apiClient.post(
+    `/api/projects/${projectId}/answer`,
+    {
+      question_id: questionId,
+      answer,
+    },
+    { timeout: 120000 }
+  );
   return res.data;
 }
 
@@ -100,9 +289,11 @@ export async function resolveConflictRemote(
 }
 
 export async function compileBriefRemote(projectId, allowOpenGaps = true) {
-  const res = await apiClient.post(`/api/projects/${projectId}/compile`, {
-    allow_open_gaps: allowOpenGaps,
-  });
+  const res = await apiClient.post(
+    `/api/projects/${projectId}/compile`,
+    { allow_open_gaps: allowOpenGaps },
+    { timeout: 120000 }
+  );
   return res.data;
 }
 
@@ -114,10 +305,64 @@ export async function updateSectionRemote(projectId, sectionKey, content) {
   return res.data;
 }
 
+export async function updateProjectMetaRemote(projectId, patch) {
+  const res = await apiClient.patch(`/api/projects/${projectId}`, patch);
+  return res.data;
+}
+
 export function getPdfExportUrl(projectId) {
   return `${getBackendBaseUrl()}/api/projects/${projectId}/export/pdf`;
 }
 
 export function getMarkdownExportUrl(projectId) {
   return `${getBackendBaseUrl()}/api/projects/${projectId}/export/markdown`;
+}
+
+export async function fetchBriefVersionsRemote(projectId) {
+  const res = await apiClient.get(
+    `/api/projects/${encodeURIComponent(projectId)}/brief/versions`
+  );
+  return res.data;
+}
+
+export async function createBriefVersionRemote(projectId, note = '') {
+  const res = await apiClient.post(
+    `/api/projects/${encodeURIComponent(projectId)}/brief/versions`,
+    { note }
+  );
+  return res.data;
+}
+
+export async function restoreBriefVersionRemote(projectId, versionId) {
+  const res = await apiClient.post(
+    `/api/projects/${encodeURIComponent(projectId)}/brief/versions/${encodeURIComponent(versionId)}/restore`
+  );
+  return res.data;
+}
+
+export async function startEngineeringPipelineRemote(
+  projectId,
+  { executeInSandbox = true, maxRepairAttempts = 2 } = {}
+) {
+  const res = await apiClient.post(
+    `/api/projects/${encodeURIComponent(projectId)}/pipeline/start`,
+    {
+      execute_in_sandbox: executeInSandbox,
+      max_repair_attempts: maxRepairAttempts,
+    }
+  );
+  return res.data;
+}
+
+export function getPipelineStreamUrl(jobId) {
+  return `${getBackendBaseUrl()}/api/jobs/${encodeURIComponent(jobId)}/stream`;
+}
+
+export function getPipelineDeliveryZipUrl(jobId) {
+  return `${getBackendBaseUrl()}/api/jobs/${encodeURIComponent(jobId)}/delivery.zip`;
+}
+
+export async function fetchPipelineJobRemote(jobId) {
+  const res = await apiClient.get(`/api/jobs/${encodeURIComponent(jobId)}`);
+  return res.data;
 }

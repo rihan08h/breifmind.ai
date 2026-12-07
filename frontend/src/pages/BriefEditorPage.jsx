@@ -7,7 +7,6 @@ import {
   FileText,
   Download,
   FileDown,
-  Eye,
   Edit3,
   Check,
   Sliders,
@@ -19,10 +18,22 @@ import {
   Calendar,
   ListTree,
   Share2,
+  Loader2,
+  Bot,
+  Code2,
+  Sparkles,
+  History,
+  RotateCcw,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
-import { DEFAULT_12_SECTION_TEMPLATE } from '../data/seedData';
-import { getMarkdownExportUrl, getPdfExportUrl } from '../services/api';
+import {
+  createBriefVersionRemote,
+  fetchBriefVersionsRemote,
+  getMarkdownExportUrl,
+  getPdfExportUrl,
+  restoreBriefVersionRemote,
+} from '../services/api';
+import AgentToolTrace from '../components/AgentToolTrace';
 
 export default function BriefEditorPage() {
   const { id } = useParams();
@@ -31,9 +42,11 @@ export default function BriefEditorPage() {
     projects,
     activeProjectId,
     setActiveProjectId,
+    upsertProject,
     updateProjectMeta,
     updateSectionContent,
     compileBrief,
+    runProjectAgent,
     pagePrefs,
     updatePagePrefs,
   } = useAppStore();
@@ -53,16 +66,72 @@ export default function BriefEditorPage() {
   }, [project, activeProjectId, setActiveProjectId]);
 
   const sections = useMemo(() => {
-    if (!project) return [];
-    if (project.sections && project.sections.length > 0) {
-      return project.sections;
-    }
-    return DEFAULT_12_SECTION_TEMPLATE(project);
+    return project?.sections || [];
   }, [project]);
 
   const [selectedKey, setSelectedKey] = useState('overview');
   const [isEditing, setIsEditing] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [sectionDraft, setSectionDraft] = useState('');
+  const [requestError, setRequestError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [agentOpen, setAgentOpen] = useState(false);
+  const [agentPrompt, setAgentPrompt] = useState('');
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [agentOutcome, setAgentOutcome] = useState(null);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [versions, setVersions] = useState([]);
+  const [versionBusy, setVersionBusy] = useState(false);
+
+  useEffect(() => {
+    setTitleDraft(project?.title || '');
+    setAgentOutcome(null);
+    if (project?.id) {
+      fetchBriefVersionsRemote(project.id)
+        .then((res) => setVersions(res.versions || []))
+        .catch(() => setVersions([]));
+    }
+  }, [project?.id, project?.title, project?.updated_at]);
+
+  const handleSaveSnapshot = async () => {
+    if (!project || versionBusy) return;
+    setVersionBusy(true);
+    setRequestError('');
+    try {
+      const res = await createBriefVersionRemote(
+        project.id,
+        `Manual snapshot (${sections.length} sections)`
+      );
+      setVersions(res.versions || []);
+    } catch (err) {
+      setRequestError(err?.response?.data?.detail || err.message);
+    } finally {
+      setVersionBusy(false);
+    }
+  };
+
+  const handleRestoreVersion = async (versionId) => {
+    if (!project || versionBusy) return;
+    setVersionBusy(true);
+    setRequestError('');
+    try {
+      const restored = await restoreBriefVersionRemote(project.id, versionId);
+      upsertProject(restored);
+      setIsEditing(false);
+    } catch (err) {
+      setRequestError(err?.response?.data?.detail || err.message);
+    } finally {
+      setVersionBusy(false);
+    }
+  };
+
+  const activeSection =
+    sections.find((s) => s.key === selectedKey) || sections[0] || null;
+
+  useEffect(() => {
+    setSectionDraft(activeSection?.content || '');
+  }, [activeSection?.key, activeSection?.content]);
 
   if (!project) {
     return (
@@ -77,9 +146,6 @@ export default function BriefEditorPage() {
       </div>
     );
   }
-
-  const activeSection =
-    sections.find((s) => s.key === selectedKey) || sections[0];
 
   const fontClass =
     pagePrefs.fontFamily === 'serif'
@@ -98,32 +164,65 @@ export default function BriefEditorPage() {
   const widthClass =
     pagePrefs.pageWidth === 'large' ? 'max-w-[920px]' : 'max-w-[680px]';
 
-  const handleDownloadMarkdown = () => {
-    if (!project.id.startsWith('local-') && !project.id.startsWith('demo-')) {
-      window.open(getMarkdownExportUrl(project.id), '_blank');
-      return;
+  const handleSaveTitle = async () => {
+    if (!project || !titleDraft.trim() || titleDraft === project.title) return;
+    setRequestError('');
+    try {
+      await updateProjectMeta(project.id, { title: titleDraft.trim() });
+    } catch (error) {
+      setRequestError(error?.response?.data?.detail || error.message);
     }
-    const md = [
-      `# ${project.title}`,
-      `Domain: ${project.domain} | Clarity Score: ${project.clarity_score}%`,
-      '',
-      ...sections.map((s) => `## ${String(s.number).padStart(2, '0')}. ${s.title}\n\n${s.content}\n`),
-    ].join('\n');
-    const blob = new Blob([md], { type: 'text/markdown' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${project.title.toLowerCase().replace(/\s+/g, '_')}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
   };
 
-  const handleDownloadPdf = async () => {
-    if (!project.id.startsWith('local-') && !project.id.startsWith('demo-')) {
-      window.open(getPdfExportUrl(project.id), '_blank');
-      return;
+  const handleSaveSection = async () => {
+    if (!project || !activeSection || saving) return;
+    setSaving(true);
+    setRequestError('');
+    try {
+      await updateSectionContent(project.id, activeSection.key, sectionDraft);
+      setIsEditing(false);
+    } catch (error) {
+      setRequestError(error?.response?.data?.detail || error.message);
+    } finally {
+      setSaving(false);
     }
-    window.print();
+  };
+
+  const handleCompile = async () => {
+    if (!project || saving) return;
+    setSaving(true);
+    setRequestError('');
+    try {
+      await compileBrief(project.id, true);
+    } catch (error) {
+      setRequestError(error?.response?.data?.detail || error.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRefineWithAgent = async (e) => {
+    e.preventDefault();
+    const text = agentPrompt.trim();
+    if (!text || agentBusy) return;
+    setAgentBusy(true);
+    setRequestError('');
+    try {
+      const targetContext = activeSection
+        ? `Focus on section "${activeSection.key}" ("${activeSection.title}") unless broader updates are requested. `
+        : '';
+      const result = await runProjectAgent(project.id, `${targetContext}${text}`);
+      setAgentOutcome({
+        answer: result.answer,
+        toolTrace: result.tool_trace || [],
+        modelUsed: result.model_used || '',
+      });
+      setAgentPrompt('');
+    } catch (error) {
+      setRequestError(error?.response?.data?.detail || error.message);
+    } finally {
+      setAgentBusy(false);
+    }
   };
 
   return (
@@ -154,20 +253,69 @@ export default function BriefEditorPage() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setIsEditing((v) => !v)}
+            onClick={() => setAgentOpen((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+              agentOpen
+                ? 'border-[#405CF5] bg-[#405CF5]/10 text-[#405CF5]'
+                : 'border-[#E7EAF2] bg-white text-[#4D5871] hover:border-[#405CF5]/40'
+            }`}
+          >
+            <Bot className="h-3.5 w-3.5 text-[#405CF5]" />
+            <span>Refine with Agent</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate(`/build?fromProject=${project.id}`)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#405CF5]/10 px-3 py-1.5 text-xs font-semibold text-[#405CF5] hover:bg-[#405CF5]/15"
+          >
+            <Code2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Build App</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!activeSection || saving}
+            onClick={() => {
+              if (isEditing) {
+                handleSaveSection();
+              } else {
+                setSectionDraft(activeSection?.content || '');
+                setIsEditing(true);
+              }
+            }}
             className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
               isEditing
                 ? 'border-[#405CF5] bg-[#405CF5]/10 text-[#405CF5]'
                 : 'border-[#E7EAF2] bg-white text-[#4D5871]'
             }`}
           >
-            {isEditing ? <Eye className="h-3.5 w-3.5" /> : <Edit3 className="h-3.5 w-3.5" />}
-            <span>{isEditing ? 'Preview' : 'Edit'}</span>
+            {saving ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : isEditing ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <Edit3 className="h-3.5 w-3.5" />
+            )}
+            <span>{saving ? 'Saving' : isEditing ? 'Save section' : 'Edit'}</span>
           </button>
 
           <button
             type="button"
-            onClick={handleDownloadMarkdown}
+            onClick={() => setVersionsOpen((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+              versionsOpen
+                ? 'border-[#405CF5] bg-[#EEF2FF] text-[#405CF5]'
+                : 'border-[#E7EAF2] bg-white text-[#172033] hover:bg-[#F8F9FC]'
+            }`}
+          >
+            <History className="h-3.5 w-3.5 text-[#405CF5]" />
+            <span className="hidden sm:inline">Versions ({versions.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => window.open(getMarkdownExportUrl(project.id), '_blank')}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[#E7EAF2] bg-white px-3 py-1.5 text-xs font-medium text-[#172033] hover:bg-[#F8F9FC]"
           >
             <FileDown className="h-3.5 w-3.5 text-[#405CF5]" />
@@ -176,7 +324,7 @@ export default function BriefEditorPage() {
 
           <button
             type="button"
-            onClick={handleDownloadPdf}
+            onClick={() => window.open(getPdfExportUrl(project.id), '_blank')}
             className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#405CF5] to-[#8B7CF6] px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:opacity-95"
           >
             <Download className="h-3.5 w-3.5" />
@@ -202,6 +350,60 @@ export default function BriefEditorPage() {
       </header>
 
       {/* 3-Pane Body */}
+      {versionsOpen && (
+        <div className="border-b border-[#E7EAF2] bg-white px-6 py-3">
+          <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#172033]">
+              <History className="h-4 w-4 text-[#405CF5]" />
+              <span>Immutable Brief Version History ({versions.length})</span>
+            </div>
+            <button
+              type="button"
+              disabled={versionBusy || sections.length === 0}
+              onClick={handleSaveSnapshot}
+              className="rounded-lg bg-[#405CF5] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#344EDB] disabled:opacity-50"
+            >
+              {versionBusy ? 'Saving...' : 'Save Version Snapshot'}
+            </button>
+          </div>
+          {versions.length === 0 ? (
+            <p className="mx-auto mt-2 max-w-5xl text-xs text-[#8C96AA]">
+              No snapshots yet. Compile the brief or click Save Version Snapshot.
+            </p>
+          ) : (
+            <div className="mx-auto mt-2.5 flex max-w-5xl flex-wrap gap-2">
+              {versions.map((v) => (
+                <div
+                  key={v.id}
+                  className="flex items-center gap-2.5 rounded-xl border border-[#E7EAF2] bg-[#F8F9FC] px-3 py-2 text-xs"
+                >
+                  <div>
+                    <span className="font-semibold text-[#172033]">
+                      v{v.version_number}
+                    </span>
+                    <span className="ml-2 text-[#647087]">
+                      {v.section_count} sections · {v.clarity_score}% clarity
+                    </span>
+                    <div className="text-[10px] text-[#8C96AA]">
+                      {new Date(v.created_at).toLocaleString()} · {v.note || v.created_by}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={versionBusy}
+                    onClick={() => handleRestoreVersion(v.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E7EAF2] bg-white px-2 py-1 text-[11px] font-medium text-[#405CF5] hover:border-[#405CF5]"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Restore
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="flex flex-1 overflow-hidden">
         {/* Left 12-Section Outline */}
         {pagePrefs.showPageOutline && (
@@ -213,10 +415,10 @@ export default function BriefEditorPage() {
               {project.stage !== 'COMPILED' && (
                 <button
                   type="button"
-                  onClick={() => compileBrief(project.id, true)}
+                  onClick={handleCompile}
                   className="text-[11px] font-semibold text-[#405CF5] hover:underline"
                 >
-                  Recompile
+                  Compile
                 </button>
               )}
             </div>
@@ -252,6 +454,51 @@ export default function BriefEditorPage() {
             layout
             className={`mx-auto ${widthClass} ${fontClass} ${sizeClass}`}
           >
+            {agentOpen && (
+              <form
+                onSubmit={handleRefineWithAgent}
+                className="mb-6 rounded-2xl border border-[#405CF5]/25 bg-[#F8F9FC] p-4"
+              >
+                <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[#405CF5]">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>
+                    BriefMind Agent — Refine{' '}
+                    {activeSection ? `"${activeSection.title}"` : 'this brief'} via MCP
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={agentPrompt}
+                    onChange={(e) => setAgentPrompt(e.target.value)}
+                    placeholder="e.g., Add concrete REST API schema notes and acceptance criteria..."
+                    className="flex-1 rounded-xl border border-[#E7EAF2] bg-white px-3 py-2 text-xs text-[#172033] focus:border-[#405CF5] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!agentPrompt.trim() || agentBusy}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#405CF5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#344EDB] disabled:opacity-50"
+                  >
+                    {agentBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>{agentBusy ? 'Running...' : 'Run Agent'}</span>
+                  </button>
+                </div>
+                {agentOutcome && (
+                  <div className="mt-3 rounded-xl border border-[#E7EAF2] bg-white p-3">
+                    <AgentToolTrace
+                      toolTrace={agentOutcome.toolTrace}
+                      modelUsed={agentOutcome.modelUsed}
+                    />
+                    <div className="markdown-body text-xs">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {agentOutcome.answer}
+                      </ReactMarkdown>
+                    </div>
+                  </div>
+                )}
+              </form>
+            )}
+
             {pagePrefs.showCoverImage && (
               <div className="mb-6 flex h-24 w-full items-end rounded-2xl bg-gradient-to-r from-[#405CF5] to-[#8B7CF6] p-4">
                 <span className="rounded-lg bg-white/20 px-2.5 py-1 text-xs font-medium text-white">
@@ -278,10 +525,12 @@ export default function BriefEditorPage() {
               )}
               <input
                 type="text"
-                value={project.title}
-                onChange={(e) =>
-                  updateProjectMeta(project.id, { title: e.target.value })
-                }
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={handleSaveTitle}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                }}
                 className="w-full bg-transparent text-3xl font-bold tracking-tight text-[#172033] focus:outline-none"
               />
             </div>
@@ -326,36 +575,52 @@ export default function BriefEditorPage() {
 
             {/* Active Section Content */}
             <div className="mt-8">
-              <div className="mb-3 flex items-center justify-between border-b border-[#E7EAF2] pb-2">
-                <span className="text-xs font-semibold tracking-wider text-[#405CF5] uppercase">
-                  Section {String(activeSection.number).padStart(2, '0')} of 12
-                </span>
-                <span className="text-xs font-medium text-[#8C96AA]">
-                  {activeSection.title}
-                </span>
-              </div>
-
-              {isEditing ? (
-                <textarea
-                  rows={14}
-                  value={activeSection.content}
-                  onChange={(e) =>
-                    updateSectionContent(
-                      project.id,
-                      activeSection.key,
-                      e.target.value
-                    )
-                  }
-                  className="w-full rounded-xl border border-[#E7EAF2] bg-[#F8F9FC] p-4 font-mono text-xs leading-relaxed text-[#172033] focus:border-[#405CF5] focus:bg-white focus:outline-none"
-                />
+              {requestError && (
+                <p role="alert" className="mb-4 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                  {requestError}
+                </p>
+              )}
+              {activeSection ? (
+                <>
+                  <div className="mb-3 flex items-center justify-between border-b border-[#E7EAF2] pb-2">
+                    <span className="text-xs font-semibold tracking-wider text-[#405CF5] uppercase">
+                      Section {String(activeSection.number).padStart(2, '0')} of 12
+                    </span>
+                    <span className="text-xs font-medium text-[#8C96AA]">
+                      {activeSection.title}
+                    </span>
+                  </div>
+                  {isEditing ? (
+                    <textarea
+                      rows={14}
+                      value={sectionDraft}
+                      onChange={(e) => setSectionDraft(e.target.value)}
+                      className="w-full rounded-xl border border-[#E7EAF2] bg-[#F8F9FC] p-4 font-mono text-xs leading-relaxed text-[#172033] focus:border-[#405CF5] focus:bg-white focus:outline-none"
+                    />
+                  ) : (
+                    <div className="markdown-body">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {activeSection.content}
+                      </ReactMarkdown>
+                    </div>
+                  )}
+                </>
               ) : (
-                <div
-                  onDoubleClick={() => setIsEditing(true)}
-                  className="markdown-body cursor-text"
-                >
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                    {activeSection.content}
-                  </ReactMarkdown>
+                <div className="rounded-xl border border-dashed border-[#DDE2EE] p-6 text-center">
+                  <p className="text-sm font-medium text-[#172033]">
+                    This brief has not been generated yet.
+                  </p>
+                  <p className="mt-1 text-xs text-[#647087]">
+                    The AI agent will create its contents from this project&apos;s actual requirements.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleCompile}
+                    className="mt-4 rounded-xl bg-[#405CF5] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    {saving ? 'Generating...' : 'Generate with AI'}
+                  </button>
                 </div>
               )}
             </div>
