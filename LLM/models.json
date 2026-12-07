@@ -1,0 +1,118 @@
+{
+  "providers": {
+    "gemini": {
+      "display_name": "Google Gemini",
+      "protocol": "gemini",
+      "api_key_env": ["GEMINI_API_KEY", "LLM_API_KEY"],
+      "model_override_env": "GEMINI_MODEL"
+    },
+    "qwen": {
+      "display_name": "Alibaba Qwen (DashScope)",
+      "protocol": "openai_compatible",
+      "api_key_env": ["DASHSCOPE_API_KEY", "QWEN_API_KEY"],
+      "base_url_env": "QWEN_BASE_URL",
+      "default_base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    },
+    "deepseek": {
+      "display_name": "DeepSeek",
+      "protocol": "openai_compatible",
+      "api_key_env": ["DEEPSEEK_API_KEY"],
+      "base_url_env": "DEEPSEEK_BASE_URL",
+      "default_base_url": "https://api.deepseek.com/v1"
+    },
+    "mistral": {
+      "display_name": "Mistral AI",
+      "protocol": "openai_compatible",
+      "api_key_env": ["MISTRAL_API_KEY"],
+      "base_url_env": "MISTRAL_BASE_URL",
+      "default_base_url": "https://api.mistral.ai/v1"
+    },
+    "openai": {
+      "display_name": "OpenAI",
+      "protocol": "openai_compatible",
+      "api_key_env": ["OPENAI_API_KEY"],
+      "base_url_env": "OPENAI_BASE_URL",
+      "default_base_url": "https://api.openai.com/v1"
+    }
+  },
+  "models": [
+    {
+      "id": "gemini-primary",
+      "provider": "gemini",
+      "model_name": "gemini-3.7-flash",
+      "use_provider_override": true,
+      "capabilities": ["discovery", "brief", "architecture", "frontend", "backend", "review", "repair", "general"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.15,
+      "cost_per_1m_output": 0.60,
+      "context_window": 1000000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "qwen-max",
+      "provider": "qwen",
+      "model_name": "qwen-max",
+      "capabilities": ["architecture", "frontend", "brief", "general"],
+      "complexity": "high",
+      "cost_per_1m_input": 1.60,
+      "cost_per_1m_output": 6.40,
+      "context_window": 128000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "qwen-plus",
+      "provider": "qwen",
+      "model_name": "qwen-plus",
+      "capabilities": ["discovery", "brief", "general"],
+      "complexity": "medium",
+      "cost_per_1m_input": 0.40,
+      "cost_per_1m_output": 1.20,
+      "context_window": 128000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "deepseek-chat",
+      "provider": "deepseek",
+      "model_name": "deepseek-chat",
+      "capabilities": ["backend", "database", "testing", "general"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.27,
+      "cost_per_1m_output": 1.10,
+      "context_window": 128000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "deepseek-reasoner",
+      "provider": "deepseek",
+      "model_name": "deepseek-reasoner",
+      "capabilities": ["repair", "architecture", "review"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.55,
+      "cost_per_1m_output": 2.19,
+      "context_window": 128000,
+      "supports_structured_output": false
+    },
+    {
+      "id": "mistral-large",
+      "provider": "mistral",
+      "model_name": "mistral-large-latest",
+      "capabilities": ["review", "backend", "frontend", "brief"],
+      "complexity": "high",
+      "cost_per_1m_input": 2.00,
+      "cost_per_1m_output": 6.00,
+      "context_window": 128000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "openai-primary",
+      "provider": "openai",
+      "model_name": "gpt-4o-mini",
+      "capabilities": ["discovery", "brief", "review", "repair", "general"],
+      "complexity": "medium",
+      "cost_per_1m_input": 0.15,
+      "cost_per_1m_output": 0.60,
+      "context_window": 128000,
+      "supports_structured_output": true
+    }
+  ]
+}
