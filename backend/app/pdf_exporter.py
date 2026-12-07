@@ -60,6 +60,15 @@ def render_brief_markdown(project: ProjectRecord) -> str:
 
 
 def render_brief_pdf_bytes(project: ProjectRecord) -> bytes:
+    """Render PDF via Jinja2 + WeasyPrint when available, falling back to fpdf2."""
+    try:
+        import weasyprint  # type: ignore[import-not-found]
+
+        html = render_brief_html(project)
+        return weasyprint.HTML(string=html).write_pdf()
+    except Exception:
+        pass
+
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=16)
     pdf.add_page()

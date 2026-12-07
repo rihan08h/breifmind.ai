@@ -1,0 +1,343 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path, PurePosixPath
+import re
+import sys
+from typing import Any
+from uuid import uuid4
+
+from dotenv import load_dotenv
+
+from .agent_orchestrator import (
+    BACKEND_ROOT,
+    MAX_HISTORY_MESSAGES,
+    MAX_MESSAGE_LENGTH,
+    briefmind_mcp_server_spec,
+    build_safe_subprocess_env,
+    format_history,
+    run_langgraph_mcp_agent,
+)
+from .gemini_client import AIServiceError, create_chat_model, get_primary_model
+
+PROJECTS_ROOT = Path(__file__).resolve().parent.parent / 'generated_projects'
+load_dotenv(BACKEND_ROOT / '.env', override=False)
+
+MAX_FILES = 120
+MAX_FILE_BYTES = 200_000
+MAX_PROJECT_BYTES = 2_000_000
+MODEL = get_primary_model()
+
+SYSTEM_INSTRUCTION = """\
+You are BriefMind Code Builder, an agentic software engineer integrated into BriefMind AI.
+Build and modify complete, runnable web applications from the user's requests and verified BriefMind project briefs.
+
+You have access to:
+1. Code Workspace MCP tools (`list_project_files`, `read_project_file`, `write_project_file`, `delete_project_file`, `search_project_files`) scoped to this generated project.
+2. BriefMind Intelligence MCP tools (`list_briefmind_projects`, `get_project_context`, `get_brief_sections`, `search_project_knowledge`) to read verified requirements, user roles, workflows, data entities, and 12-section Engineering Briefs.
+
+WORKFLOW RULES:
+- When a BriefMind project ID is linked or referenced, inspect it with `get_project_context` and `get_brief_sections` FIRST so your implementation faithfully satisfies every confirmed requirement, workflow, role, data entity, and acceptance criterion.
+- Use the workspace file tools to inspect and create/update project files; never claim a file was created unless a tool confirms it.
+- Prefer a complete, polished, responsive web application with clean architecture, sensible styling, and a README with setup/run instructions.
+- When a request is actionable, start implementing instead of only describing a plan. Ask a concise question only when a missing decision prevents safe implementation.
+- Work only inside the provided project workspace. Never create secrets, `.env` files, or API keys in source files, access data outside the workspace, or claim to have run commands or tests.
+- Finish with a concise summary listing the generated files and how they map to the requirements. The application is delivered as a downloadable ZIP.
+"""
+
+_PROJECT_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{1,80}$')
+_BLOCKED_PARTS = {'.git', '.venv', 'node_modules', '__pycache__'}
+_WINDOWS_RESERVED_NAMES = {
+    'CON', 'PRN', 'AUX', 'NUL',
+    *(f'COM{number}' for number in range(1, 10)),
+    *(f'LPT{number}' for number in range(1, 10)),
+}
+
+
+class CodeAgentError(RuntimeError):
+    """Raised when the coding agent cannot safely complete a request."""
+
+
+def _get_llm():
+    try:
+        return create_chat_model(MODEL, temperature=0.2)
+    except AIServiceError as exc:
+        raise CodeAgentError(str(exc)) from exc
+
+
+def new_project_id() -> str:
+    return f'build-{uuid4().hex[:16]}'
+
+
+def _project_root(project_id: str) -> Path:
+    if not _PROJECT_ID_RE.fullmatch(project_id):
+        raise CodeAgentError('Invalid generated project ID.')
+
+    root = PROJECTS_ROOT.resolve()
+    project_dir = (root / project_id).resolve()
+    try:
+        project_dir.relative_to(root)
+    except ValueError as exc:
+        raise CodeAgentError('Project path is outside the generated-project area.') from exc
+
+    project_dir.mkdir(parents=True, exist_ok=True)
+    return project_dir
+
+
+class AgentWorkspace:
+    """File tools scoped to one generated project directory."""
+
+    def __init__(self, project_id: str, linked_project_id: str | None = None):
+        self.project_id = project_id
+        self.linked_project_id = linked_project_id
+        self.root = _project_root(project_id)
+
+    def _target(self, path: str) -> Path:
+        if not path or '\\' in path or ':' in path or len(path) > 240:
+            raise CodeAgentError('Use a relative project file path.')
+
+        relative = PurePosixPath(path)
+        if relative.is_absolute() or any(
+            part in ('', '.', '..')
+            or part in _BLOCKED_PARTS
+            or part.endswith(('.', ' '))
+            or any(character in part for character in '<>:"|?*')
+            or part.split('.')[0].upper() in _WINDOWS_RESERVED_NAMES
+            for part in relative.parts
+        ):
+            raise CodeAgentError('That project file path is not allowed.')
+        if relative.name.lower() == '.env':
+            raise CodeAgentError('Do not write secrets or .env files into generated projects.')
+
+        target = (self.root / Path(*relative.parts)).resolve()
+        try:
+            target.relative_to(self.root)
+        except ValueError as exc:
+            raise CodeAgentError('File path is outside the project workspace.') from exc
+        return target
+
+    def list_files(self) -> list[str]:
+        files = []
+        for path in self.root.rglob('*'):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                path.resolve().relative_to(self.root)
+            except ValueError:
+                continue
+            files.append(path.relative_to(self.root).as_posix())
+        return sorted(files)[:MAX_FILES]
+
+    def read_file(self, path: str) -> dict[str, Any]:
+        try:
+            target = self._target(path)
+            if not target.is_file() or target.stat().st_size > MAX_FILE_BYTES:
+                return {'error': 'File does not exist or is too large to read.'}
+            return {'path': path, 'content': target.read_text(encoding='utf-8')}
+        except (CodeAgentError, OSError, UnicodeError) as exc:
+            return {'error': str(exc)}
+
+    def write_file(self, path: str, content: str) -> dict[str, Any]:
+        try:
+            target = self._target(path)
+            if not isinstance(content, str):
+                return {'error': 'File content must be text.'}
+            content_bytes = content.encode('utf-8')
+            existing_files = self.list_files()
+            is_new_file = not target.exists()
+            if is_new_file and len(existing_files) >= MAX_FILES:
+                return {'error': f'Project file limit is {MAX_FILES}.'}
+            if len(content_bytes) > MAX_FILE_BYTES:
+                return {'error': f'File size limit is {MAX_FILE_BYTES} bytes.'}
+
+            existing_total = sum(
+                (self.root / file).stat().st_size
+                for file in existing_files
+                if (self.root / file) != target
+            )
+            if existing_total + len(content_bytes) > MAX_PROJECT_BYTES:
+                return {'error': f'Project size limit is {MAX_PROJECT_BYTES} bytes.'}
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content_bytes)
+            return {'written': path, 'bytes': len(content_bytes)}
+        except (CodeAgentError, OSError, UnicodeError) as exc:
+            return {'error': str(exc)}
+
+    def delete_file(self, path: str) -> dict[str, Any]:
+        try:
+            target = self._target(path)
+            if not target.is_file():
+                return {'error': 'File does not exist.'}
+            target.unlink()
+            return {'deleted': path}
+        except (CodeAgentError, OSError) as exc:
+            return {'error': str(exc)}
+
+    def search_files(self, query: str) -> dict[str, Any]:
+        needle = (query or '').strip().lower()
+        if not needle:
+            return {'query': query, 'matches': []}
+        matches: list[dict[str, Any]] = []
+        for rel in self.list_files():
+            if needle in rel.lower():
+                matches.append({'path': rel, 'match': 'filename'})
+                continue
+            read_res = self.read_file(rel)
+            content = read_res.get('content', '')
+            if content and needle in content.lower():
+                idx = content.lower().find(needle)
+                start = max(0, idx - 60)
+                end = min(len(content), idx + 140)
+                matches.append({'path': rel, 'match': 'content', 'snippet': content[start:end]})
+        return {'query': query, 'matches': matches[:20]}
+
+
+def _format_history(history: list[dict[str, str]]) -> list[tuple[str, str]]:
+    if len(history) > MAX_HISTORY_MESSAGES:
+        raise CodeAgentError(f'Conversation history is limited to {MAX_HISTORY_MESSAGES} messages.')
+    return format_history(history)
+
+
+async def _invoke_agent(
+    _llm: Any,
+    workspace: AgentWorkspace,
+    message: str,
+    history: list[dict[str, str]],
+) -> dict[str, Any] | str:
+    linked_project_id = getattr(workspace, 'linked_project_id', None)
+    system_prompt = SYSTEM_INSTRUCTION
+    if linked_project_id:
+        system_prompt += (
+            f'\n\nLinked BriefMind Project ID: "{linked_project_id}". '
+            f'Inspect it first using `get_project_context(project_id="{linked_project_id}")` '
+            f'and `get_brief_sections(project_id="{linked_project_id}")`.'
+        )
+
+    workspace_spec = {
+        'command': sys.executable,
+        'args': ['-m', 'app.coding_agent_mcp_server'],
+        'cwd': str(BACKEND_ROOT),
+        'env': build_safe_subprocess_env({
+            'BRIEFMIND_AGENT_PROJECT_ID': workspace.project_id,
+            'BRIEFMIND_AGENT_PROJECT_ROOT': str(workspace.root.parent),
+        }),
+    }
+    server_specs = {
+        'briefmind-code-workspace': workspace_spec,
+        'briefmind-intelligence': briefmind_mcp_server_spec(
+            project_id=linked_project_id,
+            mode='readonly',
+        ),
+    }
+    try:
+        return await run_langgraph_mcp_agent(
+            server_specs=server_specs,
+            system_instruction=system_prompt,
+            message=message,
+            history=history,
+            recursion_limit=48,
+            temperature=0.2,
+            preferred_model=MODEL,
+        )
+    except AIServiceError as exc:
+        raise CodeAgentError(str(exc)) from exc
+
+
+async def answer_with_agent_async(
+    message: str,
+    project_id: str | None = None,
+    history: list[dict[str, str]] | None = None,
+    linked_project_id: str | None = None,
+) -> dict[str, Any]:
+    clean_message = (message or '').strip()
+    if not clean_message or len(clean_message) > MAX_MESSAGE_LENGTH:
+        raise CodeAgentError(f'Message must be between 1 and {MAX_MESSAGE_LENGTH} characters.')
+
+    workspace = AgentWorkspace(
+        project_id or new_project_id(),
+        linked_project_id=linked_project_id,
+    )
+    llm = _get_llm()
+    raw_result = await _invoke_agent(
+        llm,
+        workspace,
+        clean_message,
+        _format_history_input(history),
+    )
+    if isinstance(raw_result, str):
+        answer = raw_result
+        tool_trace: list[dict[str, Any]] = []
+        model_used = MODEL
+    else:
+        answer = raw_result['answer']
+        tool_trace = raw_result.get('tool_trace', [])
+        model_used = raw_result.get('model_used', MODEL)
+
+    return {
+        'build_id': workspace.project_id,
+        'project_id': workspace.project_id,
+        'linked_project_id': linked_project_id,
+        'answer': answer,
+        'files': workspace.list_files(),
+        'tool_trace': tool_trace,
+        'model_used': model_used,
+    }
+
+
+def _format_history_input(history: list[dict[str, str]] | None) -> list[dict[str, str]]:
+    items = history or []
+    if len(items) > MAX_HISTORY_MESSAGES:
+        raise CodeAgentError(f'Conversation history is limited to {MAX_HISTORY_MESSAGES} messages.')
+    return items
+
+
+def answer_with_agent(
+    message: str,
+    project_id: str | None = None,
+    history: list[dict[str, str]] | None = None,
+    linked_project_id: str | None = None,
+) -> dict[str, Any]:
+    return asyncio.run(
+        answer_with_agent_async(
+            message=message,
+            project_id=project_id,
+            history=history,
+            linked_project_id=linked_project_id,
+        )
+    )
+
+
+def delete_project_workspace(project_id: str) -> bool:
+    import shutil
+
+    if not _PROJECT_ID_RE.fullmatch(project_id):
+        raise CodeAgentError('Invalid generated project ID.')
+    root = PROJECTS_ROOT.resolve()
+    target = (root / project_id).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise CodeAgentError('Project path is outside the generated-project area.') from exc
+    if not target.exists():
+        return False
+    shutil.rmtree(target)
+    return True
+
+
+def create_project_zip(project_id: str) -> tuple[bytes, str]:
+    from io import BytesIO
+    from zipfile import ZIP_DEFLATED, ZipFile
+
+    workspace = AgentWorkspace(project_id)
+    files = workspace.list_files()
+    if not files:
+        raise CodeAgentError('This project has no generated files to download yet.')
+
+    archive = BytesIO()
+    with ZipFile(archive, 'w', compression=ZIP_DEFLATED) as project_zip:
+        for relative_path in files:
+            target = workspace._target(relative_path)
+            if target.is_file() and not target.is_symlink():
+                project_zip.write(target, arcname=relative_path)
+    return archive.getvalue(), f'{project_id}.zip'

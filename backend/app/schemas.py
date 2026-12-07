@@ -1,4 +1,4 @@
-from typing import Literal, Optional, List
+from typing import Any, Literal, Optional, List
 from pydantic import BaseModel, Field
 
 RequirementStatus = Literal['CONFIRMED', 'MISSING', 'CONFLICT', 'UNVERIFIED']
@@ -74,8 +74,9 @@ class ProjectRecord(BaseModel):
     title: str
     domain: str
     original_prompt: str
-    pm_owner: str = '@Paula'
-    eng_lead: str = '@Edward'
+    discovery_summary: str = ''
+    pm_owner: str = ''
+    eng_lead: str = ''
     stage: WorkflowStage = 'INTERVIEW'
     clarity_score: int = 0
     turn_count: int = 1
@@ -91,8 +92,8 @@ class AnalyzePromptRequest(BaseModel):
     prompt: str = Field(..., min_length=3)
     title: Optional[str] = None
     domain_hint: Optional[str] = None
-    pm_owner: str = '@Paula'
-    eng_lead: str = '@Edward'
+    pm_owner: str = ''
+    eng_lead: str = ''
 
 
 class AnswerQuestionRequest(BaseModel):
@@ -128,3 +129,90 @@ class CompileBriefRequest(BaseModel):
 
 class UpdateSectionRequest(BaseModel):
     content: str
+
+
+class UpdateProjectMetaRequest(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=1, max_length=160)
+    pm_owner: Optional[str] = Field(default=None, max_length=160)
+    eng_lead: Optional[str] = Field(default=None, max_length=160)
+
+
+class CodeAgentMessage(BaseModel):
+    role: Literal['user', 'assistant']
+    content: str = Field(..., min_length=1, max_length=16000)
+
+
+class CodeAgentRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=16000)
+    project_id: Optional[str] = None
+    linked_project_id: Optional[str] = None
+    history: List[CodeAgentMessage] = Field(default_factory=list, max_length=20)
+
+
+class AgentToolTraceItem(BaseModel):
+    tool: str
+    server: str = ''
+    args: dict[str, Any] = Field(default_factory=dict)
+    result_preview: str = ''
+    status: Literal['ok', 'error'] = 'ok'
+
+
+class ProjectAgentMessage(BaseModel):
+    role: Literal['user', 'assistant']
+    content: str
+    tool_trace: List[AgentToolTraceItem] = Field(default_factory=list)
+    model_used: Optional[str] = None
+    created_at: str = ''
+
+
+class ProjectAgentRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=16000)
+    history: List[CodeAgentMessage] = Field(default_factory=list, max_length=20)
+
+
+class ProjectAgentResponse(BaseModel):
+    project_id: str
+    answer: str
+    tool_trace: List[AgentToolTraceItem] = Field(default_factory=list)
+    model_used: str
+    project: ProjectRecord
+    messages: List[ProjectAgentMessage] = Field(default_factory=list)
+
+
+class AgentBuildRecord(BaseModel):
+    id: str
+    linked_project_id: Optional[str] = None
+    title: str
+    files: List[str] = Field(default_factory=list)
+    messages: List[ProjectAgentMessage] = Field(default_factory=list)
+    tool_trace: List[AgentToolTraceItem] = Field(default_factory=list)
+    model_used: str = ''
+    created_at: str
+    updated_at: str
+
+
+class BuildFromBriefRequest(BaseModel):
+    message: Optional[str] = None
+    build_id: Optional[str] = None
+
+
+class UpdateGeneratedFileRequest(BaseModel):
+    content: str
+
+
+class ModelProbeRequest(BaseModel):
+    model: Optional[str] = Field(default=None, max_length=120)
+
+
+class ReviewRequirementRequest(BaseModel):
+    decision: Literal['approve', 'reject', 'defer']
+    note: str = Field(default='', max_length=1000)
+
+
+class CreateBriefVersionRequest(BaseModel):
+    note: str = Field(default='', max_length=500)
+
+
+class StartPipelineRequest(BaseModel):
+    execute_in_sandbox: bool = True
+    max_repair_attempts: int = Field(default=2, ge=0, le=5)

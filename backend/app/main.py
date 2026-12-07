@@ -1,40 +1,96 @@
-from datetime import datetime, timezone
+from io import BytesIO
 import os
 import sqlite3
-from typing import List
+from typing import List, Optional
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from sse_starlette.sse import EventSourceResponse
 
+from .agent_orchestrator import run_project_copilot_agent
+from .auth_routes import UserProfile, get_optional_user, router as auth_router
+from .intelligence import analyze_project_intelligence, record_requirement_review
+from .pipeline_jobs import (
+    build_job_delivery_zip,
+    get_job,
+    start_pipeline_job,
+    stream_job_events,
+)
 from .ai_interface import (
+    AIServiceError,
+    BRIEF_SECTIONS,
     compile_12_section_brief,
     extract_initial_requirements,
     process_interview_answer,
 )
+from .coding_agent import (
+    AgentWorkspace,
+    CodeAgentError,
+    answer_with_agent_async,
+    create_project_zip,
+    delete_project_workspace,
+)
 from .database import get_connection, init_db
+from .gemini_client import get_ai_runtime_status
+from .knowledge_store import search_projects_knowledge
+from .system_info import (
+    collect_diagnostics,
+    get_capabilities,
+    list_model_catalogue,
+    mcp_server_registry,
+    probe_mcp_servers,
+    run_model_probe,
+    suggest_project_actions,
+)
 from .pdf_exporter import (
     render_brief_html,
     render_brief_markdown,
     render_brief_pdf_bytes,
 )
 from .repository import (
+    add_requirement_to_project,
     compute_clarity_score,
+    create_brief_version,
+    delete_agent_build,
     delete_project,
+    get_agent_build,
     get_project,
+    get_project_agent_messages,
+    list_agent_builds,
+    list_brief_versions,
     list_projects,
+    now_iso,
+    resolve_conflict_in_project,
+    restore_brief_version,
+    save_agent_build,
     save_project,
+    save_project_agent_messages,
+    update_requirement_in_project,
+    update_section_in_project,
 )
 from .schemas import (
+    AgentBuildRecord,
+    AgentToolTraceItem,
     AnalyzePromptRequest,
     AnswerQuestionRequest,
+    BuildFromBriefRequest,
+    CodeAgentRequest,
     CompileBriefRequest,
+    CreateBriefVersionRequest,
     CreateRequirementRequest,
+    ModelProbeRequest,
+    ReviewRequirementRequest,
+    StartPipelineRequest,
+    ProjectAgentMessage,
+    ProjectAgentRequest,
+    ProjectAgentResponse,
     ProjectRecord,
     ProjectSummary,
-    RequirementNode,
     ResolveConflictRequest,
+    UpdateGeneratedFileRequest,
+    UpdateProjectMetaRequest,
     UpdateRequirementRequest,
     UpdateSectionRequest,
 )
@@ -43,8 +99,8 @@ init_db()
 
 app = FastAPI(
     title='BriefMind AI — Development Backend',
-    version='0.1.0',
-    description='REST API, typed requirement state persistence, Validation Gate, and 12-section PDF exporter.',
+    version='0.2.0',
+    description='REST API, Agentic AI Discovery & Code Builder (LangGraph + MCP), and 12-section PDF exporter.',
 )
 
 raw_origins = os.getenv(
@@ -60,6 +116,7 @@ app.add_middleware(
     allow_methods=['*'],
     allow_headers=['*'],
 )
+app.include_router(auth_router)
 
 
 def get_db():
@@ -71,12 +128,316 @@ def get_db():
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return now_iso()
+
+
+def _raise_ai_http_error(exc: AIServiceError):
+    raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+def _raise_code_agent_http_error(exc: CodeAgentError):
+    detail = str(exc)
+    if 'not configured' in detail or 'SDK is missing' in detail:
+        status_code = 503
+    elif 'Invalid' in detail or 'must be between' in detail or 'limited to' in detail:
+        status_code = 400
+    else:
+        status_code = 502
+    raise HTTPException(status_code=status_code, detail=detail) from exc
+
+
+def _persist_agent_build(
+    db: sqlite3.Connection,
+    *,
+    build_id: str,
+    linked_project_id: Optional[str],
+    user_message: str,
+    result: dict,
+    fallback_title: Optional[str] = None,
+) -> AgentBuildRecord:
+    timestamp = _now_iso()
+    existing = get_agent_build(db, build_id)
+    trace_items = [
+        AgentToolTraceItem.model_validate(item)
+        for item in result.get('tool_trace', [])
+    ]
+    user_entry = ProjectAgentMessage(
+        role='user',
+        content=user_message,
+        created_at=timestamp,
+    )
+    assistant_entry = ProjectAgentMessage(
+        role='assistant',
+        content=result['answer'],
+        tool_trace=trace_items,
+        model_used=result.get('model_used'),
+        created_at=timestamp,
+    )
+    if existing:
+        existing.linked_project_id = linked_project_id or existing.linked_project_id
+        existing.files = result.get('files', [])
+        existing.messages = [*existing.messages, user_entry, assistant_entry][-40:]
+        existing.tool_trace = trace_items
+        existing.model_used = result.get('model_used', existing.model_used)
+        existing.updated_at = timestamp
+        return save_agent_build(db, existing)
+
+    derived_title = (fallback_title or user_message.strip().splitlines()[0])[:80]
+    record = AgentBuildRecord(
+        id=build_id,
+        linked_project_id=linked_project_id,
+        title=derived_title or build_id,
+        files=result.get('files', []),
+        messages=[user_entry, assistant_entry],
+        tool_trace=trace_items,
+        model_used=result.get('model_used', ''),
+        created_at=timestamp,
+        updated_at=timestamp,
+    )
+    return save_agent_build(db, record)
 
 
 @app.get('/api/health')
 def health_check():
-    return {'status': 'ok', 'service': 'briefmind-backend'}
+    return {
+        'status': 'ok',
+        'service': 'briefmind-backend',
+        'ai': get_ai_runtime_status(),
+        'mcp_servers': list(mcp_server_registry().keys()),
+    }
+
+
+@app.get('/api/system/capabilities')
+def api_system_capabilities():
+    return get_capabilities()
+
+
+@app.get('/api/system/diagnostics')
+async def api_system_diagnostics(refresh: bool = False):
+    return await collect_diagnostics(force_mcp=refresh)
+
+
+@app.get('/api/system/mcp')
+async def api_system_mcp(refresh: bool = False):
+    return await probe_mcp_servers(force=refresh)
+
+
+@app.get('/api/system/models')
+async def api_system_models():
+    return await list_model_catalogue()
+
+
+@app.post('/api/system/models/probe')
+async def api_system_model_probe(payload: ModelProbeRequest):
+    return await run_model_probe(payload.model)
+
+
+@app.get('/api/projects/{project_id}/suggested-actions')
+def api_project_suggested_actions(
+    project_id: str,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project not found')
+    return {'project_id': project_id, 'actions': suggest_project_actions(project)}
+
+
+@app.get('/api/projects/{project_id}/intelligence')
+def api_project_intelligence(
+    project_id: str,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project not found')
+    return analyze_project_intelligence(project, db=db)
+
+
+@app.post('/api/projects/{project_id}/requirements/{req_id}/review')
+def api_review_requirement(
+    project_id: str,
+    req_id: str,
+    payload: ReviewRequirementRequest,
+    user: Optional[UserProfile] = Depends(get_optional_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project not found')
+
+    status_map = {
+        'approve': ('CONFIRMED', True),
+        'reject': ('UNVERIFIED', False),
+        'defer': ('MISSING', False),
+    }
+    next_status, next_approved = status_map[payload.decision]
+    updated = update_requirement_in_project(
+        db,
+        project_id,
+        req_id,
+        status=next_status,
+        approved=next_approved,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail='Requirement not found')
+
+    reviewer_label = user.email if user else 'workspace-reviewer'
+    review = record_requirement_review(
+        db,
+        project_id=project_id,
+        requirement_id=req_id,
+        decision=payload.decision,
+        reviewer=reviewer_label,
+        note=payload.note,
+    )
+    return {
+        'project': updated,
+        'review': review,
+        'intelligence': analyze_project_intelligence(updated, db=db),
+    }
+
+
+@app.get('/api/agent/status')
+def api_agent_status():
+    return get_ai_runtime_status()
+
+
+@app.get('/api/agent/search')
+def api_agent_search(
+    q: str = Query(..., min_length=1),
+    project_id: Optional[str] = None,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return {
+        'query': q,
+        'project_id': project_id,
+        'results': search_projects_knowledge(db, q, project_id=project_id, top_k=10),
+    }
+
+
+@app.get('/api/agent/builds', response_model=List[AgentBuildRecord])
+def api_list_agent_builds(
+    linked_project_id: Optional[str] = None,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return list_agent_builds(db, linked_project_id=linked_project_id)
+
+
+@app.get('/api/agent/builds/{build_id}', response_model=AgentBuildRecord)
+def api_get_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_db)):
+    record = get_agent_build(db, build_id)
+    if not record:
+        raise HTTPException(status_code=404, detail='Code builder session not found')
+    try:
+        record.files = AgentWorkspace(build_id).list_files()
+    except CodeAgentError:
+        pass
+    return record
+
+
+@app.delete('/api/agent/builds/{build_id}')
+def api_delete_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_db)):
+    deleted_record = delete_agent_build(db, build_id)
+    try:
+        deleted_files = delete_project_workspace(build_id)
+    except CodeAgentError as exc:
+        _raise_code_agent_http_error(exc)
+    if not deleted_record and not deleted_files:
+        raise HTTPException(status_code=404, detail='Code builder session not found')
+    return {'deleted': True, 'id': build_id}
+
+
+@app.get('/api/agent/builds/{build_id}/files/{file_path:path}')
+def api_read_generated_file(build_id: str, file_path: str):
+    try:
+        result = AgentWorkspace(build_id).read_file(file_path)
+    except CodeAgentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if 'error' in result:
+        raise HTTPException(status_code=404, detail=result['error'])
+    return result
+
+
+@app.put('/api/agent/builds/{build_id}/files/{file_path:path}')
+def api_write_generated_file(
+    build_id: str,
+    file_path: str,
+    payload: UpdateGeneratedFileRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    try:
+        workspace = AgentWorkspace(build_id)
+        result = workspace.write_file(file_path, payload.content)
+    except CodeAgentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if 'error' in result:
+        raise HTTPException(status_code=400, detail=result['error'])
+
+    files = workspace.list_files()
+    record = get_agent_build(db, build_id)
+    if record:
+        record.files = files
+        record.updated_at = _now_iso()
+        save_agent_build(db, record)
+    return {**result, 'files': files}
+
+
+@app.post('/api/agent/chat')
+async def api_agent_chat(
+    payload: CodeAgentRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    linked_project = None
+    existing_build = get_agent_build(db, payload.project_id) if payload.project_id else None
+    effective_linked_id = payload.linked_project_id or (
+        existing_build.linked_project_id if existing_build else None
+    )
+    if effective_linked_id:
+        linked_project = get_project(db, effective_linked_id)
+        if not linked_project:
+            raise HTTPException(status_code=404, detail='Linked BriefMind project not found')
+
+    try:
+        result = await answer_with_agent_async(
+            message=payload.message,
+            project_id=payload.project_id,
+            history=[message.model_dump() for message in payload.history],
+            linked_project_id=effective_linked_id,
+        )
+    except CodeAgentError as exc:
+        _raise_code_agent_http_error(exc)
+
+    fallback_title = (
+        f'{linked_project.title} — Code Build'
+        if linked_project
+        else None
+    )
+    build_record = _persist_agent_build(
+        db,
+        build_id=result['build_id'],
+        linked_project_id=effective_linked_id,
+        user_message=payload.message,
+        result=result,
+        fallback_title=fallback_title,
+    )
+    return {
+        **result,
+        'build': build_record.model_dump(),
+    }
+
+
+@app.get('/api/agent/projects/{project_id}/download')
+def api_download_agent_project(project_id: str):
+    try:
+        archive, filename = create_project_zip(project_id)
+    except CodeAgentError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return StreamingResponse(
+        BytesIO(archive),
+        media_type='application/zip',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get('/api/projects', response_model=List[ProjectSummary])
@@ -86,17 +447,21 @@ def api_list_projects(db: sqlite3.Connection = Depends(get_db)):
 
 @app.post('/api/projects/analyze', response_model=ProjectRecord)
 def api_analyze_prompt(payload: AnalyzePromptRequest, db: sqlite3.Connection = Depends(get_db)):
-    extracted = extract_initial_requirements(
-        prompt=payload.prompt,
-        title=payload.title,
-        domain_hint=payload.domain_hint,
-    )
+    try:
+        extracted = extract_initial_requirements(
+            prompt=payload.prompt,
+            title=payload.title,
+            domain_hint=payload.domain_hint,
+        )
+    except AIServiceError as exc:
+        _raise_ai_http_error(exc)
     now = _now_iso()
     project = ProjectRecord(
         id=f'proj-{uuid.uuid4().hex[:8]}',
         title=extracted.title,
         domain=extracted.domain,
         original_prompt=payload.prompt.strip(),
+        discovery_summary=extracted.summary,
         pm_owner=payload.pm_owner,
         eng_lead=payload.eng_lead,
         stage='INTERVIEW' if extracted.questions else 'VALIDATION',
@@ -129,6 +494,118 @@ def api_delete_project(project_id: str, db: sqlite3.Connection = Depends(get_db)
     return {'deleted': True, 'id': project_id}
 
 
+@app.get('/api/projects/{project_id}/agent/messages', response_model=List[ProjectAgentMessage])
+def api_get_project_agent_messages(project_id: str, db: sqlite3.Connection = Depends(get_db)):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+    return get_project_agent_messages(db, project_id)
+
+
+@app.post('/api/projects/{project_id}/agent', response_model=ProjectAgentResponse)
+async def api_run_project_agent(
+    project_id: str,
+    payload: ProjectAgentRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+
+    stored_messages = get_project_agent_messages(db, project_id)
+    history = (
+        [{'role': m.role, 'content': m.content} for m in payload.history]
+        if payload.history
+        else [{'role': m.role, 'content': m.content} for m in stored_messages[-16:]]
+    )
+
+    try:
+        agent_result = await run_project_copilot_agent(
+            project_id=project_id,
+            message=payload.message,
+            history=history,
+        )
+    except AIServiceError as exc:
+        _raise_ai_http_error(exc)
+
+    timestamp = _now_iso()
+    trace_items = [
+        AgentToolTraceItem.model_validate(item)
+        for item in agent_result.get('tool_trace', [])
+    ]
+    updated_messages = save_project_agent_messages(
+        db,
+        project_id,
+        [
+            *stored_messages,
+            ProjectAgentMessage(
+                role='user',
+                content=payload.message.strip(),
+                created_at=timestamp,
+            ),
+            ProjectAgentMessage(
+                role='assistant',
+                content=agent_result['answer'],
+                tool_trace=trace_items,
+                model_used=agent_result['model_used'],
+                created_at=timestamp,
+            ),
+        ],
+    )
+    refreshed_project = get_project(db, project_id) or project
+    return ProjectAgentResponse(
+        project_id=project_id,
+        answer=agent_result['answer'],
+        tool_trace=trace_items,
+        model_used=agent_result['model_used'],
+        project=refreshed_project,
+        messages=updated_messages,
+    )
+
+
+@app.post('/api/projects/{project_id}/build')
+async def api_build_from_brief(
+    project_id: str,
+    payload: BuildFromBriefRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+
+    custom_prompt = (payload.message or '').strip()
+    prompt = custom_prompt or (
+        f'Build a complete, runnable web application for the BriefMind project "{project.title}" '
+        f'(project_id="{project.id}", domain="{project.domain}"). '
+        'First call `get_project_context` and `get_brief_sections` to inspect all verified requirements, '
+        'roles, workflows, data entities, and acceptance criteria, then implement the application files '
+        'including a clear README.md with setup instructions.'
+    )
+
+    try:
+        result = await answer_with_agent_async(
+            message=prompt,
+            project_id=payload.build_id,
+            history=[],
+            linked_project_id=project_id,
+        )
+    except CodeAgentError as exc:
+        _raise_code_agent_http_error(exc)
+
+    build_record = _persist_agent_build(
+        db,
+        build_id=result['build_id'],
+        linked_project_id=project_id,
+        user_message=prompt,
+        result=result,
+        fallback_title=f'{project.title} — Code Build',
+    )
+    return {
+        **result,
+        'build': build_record.model_dump(),
+    }
+
+
 @app.post('/api/projects/{project_id}/answer', response_model=ProjectRecord)
 def api_answer_question(
     project_id: str,
@@ -143,7 +620,10 @@ def api_answer_question(
     if not target_q:
         raise HTTPException(status_code=404, detail='Question not found')
 
-    result = process_interview_answer(project, target_q, payload.answer)
+    try:
+        result = process_interview_answer(project, target_q, payload.answer)
+    except AIServiceError as exc:
+        _raise_ai_http_error(exc)
 
     target_q.answered = True
     target_q.selected_option = payload.answer.strip()
@@ -164,6 +644,16 @@ def api_answer_question(
 
     if result.detected_conflicts:
         project.conflicts.extend(result.detected_conflicts)
+        conflicted_ids = {
+            node_id
+            for conflict in result.detected_conflicts
+            for node_id in (conflict.node_a_id, conflict.node_b_id)
+        }
+        for requirement in project.requirements + result.new_requirements:
+            if requirement.id in conflicted_ids:
+                requirement.status = 'CONFLICT'
+                requirement.approved = False
+                requirement.is_blocker = True
 
     if result.next_question:
         project.questions.append(result.next_question)
@@ -185,22 +675,17 @@ def api_add_requirement(
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
 
-    new_node = RequirementNode(
-        id=f'req-{uuid.uuid4().hex[:8]}',
-        code=payload.code or f'REQ-{len(project.requirements) + 1}',
+    updated, _ = add_requirement_to_project(
+        db,
+        project,
+        code=payload.code,
         category=payload.category,
-        statement=payload.statement.strip(),
-        rationale=payload.rationale.strip(),
+        statement=payload.statement,
+        rationale=payload.rationale,
         status=payload.status,
-        provenance='Client Stated' if payload.status == 'CONFIRMED' else 'Unresolved Gap',
-        source_turn=project.turn_count,
         is_blocker=payload.is_blocker,
-        approved=payload.status == 'CONFIRMED',
     )
-    project.requirements.append(new_node)
-    project.clarity_score = compute_clarity_score(project)
-    project.updated_at = _now_iso()
-    return save_project(db, project)
+    return updated
 
 
 @app.patch('/api/projects/{project_id}/requirements/{req_id}', response_model=ProjectRecord)
@@ -214,27 +699,19 @@ def api_update_requirement(
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
 
-    target = next((r for r in project.requirements if r.id == req_id), None)
-    if not target:
+    updated = update_requirement_in_project(
+        db,
+        project,
+        req_id,
+        statement=payload.statement,
+        category=payload.category,
+        rationale=payload.rationale,
+        status=payload.status,
+        approved=payload.approved,
+    )
+    if not updated:
         raise HTTPException(status_code=404, detail='Requirement node not found')
-
-    if payload.statement is not None:
-        target.statement = payload.statement.strip()
-    if payload.category is not None:
-        target.category = payload.category
-    if payload.rationale is not None:
-        target.rationale = payload.rationale
-    if payload.status is not None:
-        target.status = payload.status
-    if payload.approved is not None:
-        target.approved = payload.approved
-        if payload.approved and target.status in ('UNVERIFIED', 'MISSING'):
-            target.status = 'CONFIRMED'
-            target.is_blocker = False
-
-    project.clarity_score = compute_clarity_score(project)
-    project.updated_at = _now_iso()
-    return save_project(db, project)
+    return updated
 
 
 @app.post(
@@ -251,24 +728,16 @@ def api_resolve_conflict(
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
 
-    conflict = next((c for c in project.conflicts if c.id == conflict_id), None)
-    if not conflict:
+    updated = resolve_conflict_in_project(
+        db,
+        project,
+        conflict_id,
+        resolution_choice=payload.resolution_choice,
+        keep_statement=payload.keep_statement,
+    )
+    if not updated:
         raise HTTPException(status_code=404, detail='Conflict not found')
-
-    conflict.resolved = True
-    conflict.resolution_choice = payload.resolution_choice
-
-    for req in project.requirements:
-        if req.id in (conflict.node_a_id, conflict.node_b_id) and req.status == 'CONFLICT':
-            req.status = 'CONFIRMED'
-            req.approved = True
-            req.is_blocker = False
-            if payload.keep_statement:
-                req.statement = payload.keep_statement
-
-    project.clarity_score = compute_clarity_score(project)
-    project.updated_at = _now_iso()
-    return save_project(db, project)
+    return updated
 
 
 @app.post('/api/projects/{project_id}/compile', response_model=ProjectRecord)
@@ -295,11 +764,104 @@ def api_compile_brief(
             detail='Approve or reject all AI assumptions in the Validation Gate first.',
         )
 
-    project.sections = compile_12_section_brief(project)
+    try:
+        project.sections = compile_12_section_brief(project)
+    except AIServiceError as exc:
+        _raise_ai_http_error(exc)
     project.stage = 'COMPILED'
     project.clarity_score = compute_clarity_score(project)
     project.updated_at = _now_iso()
-    return save_project(db, project)
+    saved = save_project(db, project)
+    create_brief_version(db, saved, created_by='compile', note='Compiled 12-section brief')
+    return saved
+
+
+@app.get('/api/projects/{project_id}/brief/versions')
+def api_list_brief_versions(
+    project_id: str,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+    return {'project_id': project_id, 'versions': list_brief_versions(db, project_id)}
+
+
+@app.post('/api/projects/{project_id}/brief/versions')
+def api_create_brief_version(
+    project_id: str,
+    payload: CreateBriefVersionRequest,
+    user: Optional[UserProfile] = Depends(get_optional_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+    version = create_brief_version(
+        db,
+        project,
+        created_by=user.email if user else 'workspace-user',
+        note=payload.note,
+    )
+    return {'version': version, 'versions': list_brief_versions(db, project_id)}
+
+
+@app.post('/api/projects/{project_id}/brief/versions/{version_id}/restore', response_model=ProjectRecord)
+def api_restore_brief_version(
+    project_id: str,
+    version_id: str,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    restored = restore_brief_version(db, project_id, version_id)
+    if not restored:
+        raise HTTPException(status_code=404, detail='Brief version not found')
+    return restored
+
+
+@app.post('/api/projects/{project_id}/pipeline/start')
+def api_start_pipeline(
+    project_id: str,
+    payload: StartPipelineRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+    job = start_pipeline_job(
+        project,
+        execute_in_sandbox=payload.execute_in_sandbox,
+        max_repair_attempts=payload.max_repair_attempts,
+    )
+    return {'job_id': job.job_id, 'build_id': job.build_id, 'status': job.status}
+
+
+@app.get('/api/jobs/{job_id}')
+def api_get_job(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail='Pipeline job not found')
+    return job.to_dict()
+
+
+@app.get('/api/jobs/{job_id}/stream')
+async def api_stream_job(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail='Pipeline job not found')
+    return EventSourceResponse(stream_job_events(job))
+
+
+@app.get('/api/jobs/{job_id}/delivery.zip')
+def api_download_job_delivery(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail='Pipeline job not found')
+    zip_bytes, filename = build_job_delivery_zip(job)
+    return StreamingResponse(
+        BytesIO(zip_bytes),
+        media_type='application/zip',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
 
 
 @app.put('/api/projects/{project_id}/sections/{section_key}', response_model=ProjectRecord)
@@ -313,11 +875,33 @@ def api_update_section(
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
 
-    target = next((s for s in project.sections if s.key == section_key), None)
-    if not target:
+    updated = update_section_in_project(
+        db,
+        project,
+        section_key,
+        payload.content,
+        section_definitions=BRIEF_SECTIONS,
+    )
+    if not updated:
         raise HTTPException(status_code=404, detail='Brief section not found')
+    return updated
 
-    target.content = payload.content
+
+@app.patch('/api/projects/{project_id}', response_model=ProjectRecord)
+def api_update_project_meta(
+    project_id: str,
+    payload: UpdateProjectMetaRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+    if payload.title is not None:
+        project.title = payload.title.strip()
+    if payload.pm_owner is not None:
+        project.pm_owner = payload.pm_owner.strip()
+    if payload.eng_lead is not None:
+        project.eng_lead = payload.eng_lead.strip()
     project.updated_at = _now_iso()
     return save_project(db, project)
 
@@ -328,7 +912,10 @@ def api_export_markdown(project_id: str, db: sqlite3.Connection = Depends(get_db
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
     if not project.sections:
-        project.sections = compile_12_section_brief(project)
+        try:
+            project.sections = compile_12_section_brief(project)
+        except AIServiceError as exc:
+            _raise_ai_http_error(exc)
 
     md = render_brief_markdown(project)
     filename = f"{project.title.lower().replace(' ', '_')}.md"
@@ -344,7 +931,10 @@ def api_export_html(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
     if not project.sections:
-        project.sections = compile_12_section_brief(project)
+        try:
+            project.sections = compile_12_section_brief(project)
+        except AIServiceError as exc:
+            _raise_ai_http_error(exc)
     return HTMLResponse(content=render_brief_html(project))
 
 
@@ -354,7 +944,10 @@ def api_export_pdf(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
     if not project.sections:
-        project.sections = compile_12_section_brief(project)
+        try:
+            project.sections = compile_12_section_brief(project)
+        except AIServiceError as exc:
+            _raise_ai_http_error(exc)
 
     pdf_bytes = render_brief_pdf_bytes(project)
     filename = f"{project.title.lower().replace(' ', '_')}.pdf"
