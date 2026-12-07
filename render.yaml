@@ -1,0 +1,52 @@
+services:
+  - type: web
+    name: briefmind-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: briefmind-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: briefmind-redis
+          type: redis
+          property: connectionString
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: CORS_ORIGINS
+        sync: false
+
+  - type: worker
+    name: briefmind-worker
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    dockerCommand: celery -A app.celery_worker.celery_app worker --loglevel=info
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: briefmind-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: briefmind-redis
+          type: redis
+          property: connectionString
+      - key: GEMINI_API_KEY
+        sync: false
+
+  - type: redis
+    name: briefmind-redis
+    plan: free
+    ipAllowList: []
+
+databases:
+  - name: briefmind-db
+    plan: free
+    postgresMajorVersion: "16"
