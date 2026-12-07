@@ -148,8 +148,15 @@ export default function WorkspacePage() {
     setIsWorking(true);
     setRequestError('');
     try {
-      await answerQuestion(activeProject.id, currentQuestion.id, text);
+      const updated = await answerQuestion(activeProject.id, currentQuestion.id, text);
       if (!answerText) setInputText('');
+      // When all prerequisite questions are answered and no conflicts remain,
+      // automatically launch Code Studio and start building the application.
+      const remainingQuestions = (updated?.questions || []).filter((q) => !q.answered);
+      const openConflicts = (updated?.conflicts || []).filter((c) => !c.resolved);
+      if (remainingQuestions.length === 0 && openConflicts.length === 0 && updated?.id) {
+        navigate(`/build?fromProject=${encodeURIComponent(updated.id)}&autoBuild=1`);
+      }
     } catch (error) {
       setRequestError(error?.response?.data?.detail || error.message);
     } finally {

@@ -1,25 +1,40 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import Editor from '@monaco-editor/react';
 import {
   ArrowUp,
+  Bot,
   Check,
+  ChevronDown,
+  ChevronUp,
   Code2,
+  Columns2,
   Copy,
   Download,
-  Eye,
+  ExternalLink,
   FileCode2,
+  FilePlus2,
   FolderGit2,
+  Globe,
   Link2,
   Loader2,
+  Maximize2,
+  Minimize2,
+  PanelLeft,
+  PanelRight,
+  Play,
   Plus,
+  Radio,
+  RotateCw,
   Save,
   Sparkles,
+  Square,
+  Terminal as TerminalIcon,
   Trash2,
   Wand2,
-  Play,
-  Radio,
+  X,
 } from 'lucide-react';
 import {
   buildFromBriefRemote,
@@ -27,27 +42,58 @@ import {
   deleteAgentBuildRemote,
   fetchAgentBuildById,
   fetchAgentBuilds,
+  fetchBuildProcessStatusRemote,
   fetchPipelineJobRemote,
   getAgentProjectZipUrl,
+  getBuildPreviewUrl,
   getPipelineDeliveryZipUrl,
   getPipelineStreamUrl,
+  initAgentBuildWorkspaceRemote,
   readGeneratedFileRemote,
+  restartBuildProcessRemote,
+  startBuildProcessRemote,
   startEngineeringPipelineRemote,
+  stopBuildProcessRemote,
   writeGeneratedFileRemote,
 } from '../services/api';
 import { useAppStore } from '../store/useAppStore';
 import AgentToolTrace from '../components/AgentToolTrace';
+import BuildTerminal from '../components/BuildTerminal';
+
+function detectMonacoLanguage(filePath = '') {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.tsx') || lower.endsWith('.ts')) return 'typescript';
+  if (lower.endsWith('.jsx') || lower.endsWith('.js') || lower.endsWith('.mjs'))
+    return 'javascript';
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.json')) return 'json';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
+  if (lower.endsWith('.css')) return 'css';
+  if (lower.endsWith('.md')) return 'markdown';
+  if (lower.endsWith('.sql')) return 'sql';
+  if (lower.endsWith('.yml') || lower.endsWith('.yaml')) return 'yaml';
+  if (lower.endsWith('.sh')) return 'shell';
+  return 'plaintext';
+}
 
 export default function CodeBuilderPage() {
-  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const fromProjectParam = searchParams.get('fromProject');
+  const autoBuildParam = searchParams.get('autoBuild');
+  const autoBuildTriggeredRef = useRef(false);
 
   const { projects, activeProjectId, capabilities } = useAppStore();
 
-  const [builds, setBuilds] = useState([]);
-  const [loadingBuilds, setLoadingBuilds] = useState(true);
+  // Layout panels (Antigravity IDE layout: Explorer left, Editor + Bottom Terminal center, Agent right)
+  const [explorerOpen, setExplorerOpen] = useState(true);
+  const [agentPanelOpen, setAgentPanelOpen] = useState(true);
+  const [terminalOpen, setTerminalOpen] = useState(true);
+  const [terminalTall, setTerminalTall] = useState(false);
+  const [bottomTab, setBottomTab] = useState('terminal'); // 'terminal' | 'output'
+  const [workbenchView, setWorkbenchView] = useState('code'); // 'code' | 'split' | 'preview'
 
+  // Workspace & Builds
+  const [builds, setBuilds] = useState([]);
   const [buildId, setBuildId] = useState(null);
   const [linkedProjectId, setLinkedProjectId] = useState(
     fromProjectParam || activeProjectId || ''
@@ -55,23 +101,37 @@ export default function CodeBuilderPage() {
   const [messages, setMessages] = useState([]);
   const [files, setFiles] = useState([]);
 
+  // Open Editor Tabs & Active File
+  const [openTabs, setOpenTabs] = useState([]);
   const [selectedFile, setSelectedFile] = useState(null);
   const [fileContent, setFileContent] = useState('');
   const [fileDraft, setFileDraft] = useState('');
-  const [editingFile, setEditingFile] = useState(false);
-  const [previewHtml, setPreviewHtml] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
   const [savingFile, setSavingFile] = useState(false);
   const [copiedFile, setCopiedFile] = useState(false);
+  const [creatingFile, setCreatingFile] = useState(false);
+  const [newFileName, setNewFileName] = useState('');
 
+  // Agent Chat & Pipeline
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [pipelineJob, setPipelineJob] = useState(null);
   const [pipelineEvents, setPipelineEvents] = useState([]);
   const [pipelineRunning, setPipelineRunning] = useState(false);
+
+  // Sandbox Preview Supervisor
+  const [procStatus, setProcStatus] = useState(null);
+  const [procBusy, setProcBusy] = useState(false);
+  const [previewKey, setPreviewKey] = useState(0);
+
   const eventSourceRef = useRef(null);
-  const bottomRef = useRef(null);
+  const chatEndRef = useRef(null);
+
+  const linkedProject = useMemo(
+    () => projects.find((p) => p.id === linkedProjectId) || null,
+    [projects, linkedProjectId]
+  );
 
   useEffect(() => {
     return () => {
@@ -79,154 +139,230 @@ export default function CodeBuilderPage() {
     };
   }, []);
 
-  const linkedProject = useMemo(
-    () => projects.find((p) => p.id === linkedProjectId) || null,
-    [projects, linkedProjectId]
-  );
-
   const refreshBuilds = useCallback(async () => {
-    setLoadingBuilds(true);
     try {
       const list = await fetchAgentBuilds();
       setBuilds(list);
       return list;
     } catch {
       return [];
-    } finally {
-      setLoadingBuilds(false);
     }
   }, []);
 
-  const openBuild = useCallback(async (targetBuildId) => {
-    setError('');
-    setSelectedFile(null);
-    setFileContent('');
-    setEditingFile(false);
-    setPreviewHtml(false);
-    try {
-      const record = await fetchAgentBuildById(targetBuildId);
-      setBuildId(record.id);
-      setLinkedProjectId(record.linked_project_id || '');
-      setMessages(record.messages || []);
-      setFiles(record.files || []);
-    } catch (err) {
-      setError(err?.response?.data?.detail || err.message);
-    }
-  }, []);
-
-  useEffect(() => {
-    refreshBuilds().then((list) => {
-      if (fromProjectParam) {
-        setLinkedProjectId(fromProjectParam);
-        const matching = list.find((b) => b.linked_project_id === fromProjectParam);
-        if (matching) {
-          openBuild(matching.id);
-        }
-      } else if (list.length > 0 && !buildId) {
-        openBuild(list[0].id);
+  const selectAndLoadFile = useCallback(
+    async (targetBuildId, filePath) => {
+      if (!targetBuildId || !filePath) return;
+      setSelectedFile(filePath);
+      setOpenTabs((tabs) => (tabs.includes(filePath) ? tabs : [...tabs, filePath]));
+      setLoadingFile(true);
+      try {
+        const res = await readGeneratedFileRemote(targetBuildId, filePath);
+        const text = res.content || '';
+        setFileContent(text);
+        setFileDraft(text);
+      } catch (err) {
+        setError(err?.response?.data?.detail || 'Could not load file.');
+      } finally {
+        setLoadingFile(false);
       }
-    });
-    // Only initialize on mount or explicit fromProject change
+    },
+    []
+  );
+
+  const openBuild = useCallback(
+    async (targetBuildId) => {
+      setError('');
+      try {
+        const record = await fetchAgentBuildById(targetBuildId);
+        setBuildId(record.id);
+        if (record.linked_project_id) {
+          setLinkedProjectId(record.linked_project_id);
+        }
+        setMessages(record.messages || []);
+        const nextFiles = record.files || [];
+        setFiles(nextFiles);
+        setOpenTabs(nextFiles.slice(0, 5));
+        if (nextFiles.length > 0) {
+          const preferred =
+            nextFiles.find((f) => f === 'src/App.jsx') ||
+            nextFiles.find((f) => f === 'index.html') ||
+            nextFiles[0];
+          await selectAndLoadFile(record.id, preferred);
+        } else {
+          setSelectedFile(null);
+          setFileContent('');
+          setFileDraft('');
+        }
+      } catch (err) {
+        setError(err?.response?.data?.detail || err.message);
+      }
+    },
+    [selectAndLoadFile]
+  );
+
+  const applyAgentResult = useCallback(
+    async (result) => {
+      const resolvedBuildId = result.build_id || result.project_id;
+      setBuildId(resolvedBuildId);
+      if (result.linked_project_id) {
+        setLinkedProjectId(result.linked_project_id);
+      }
+      if (result.build?.messages) {
+        setMessages(result.build.messages);
+      } else if (result.answer) {
+        setMessages((curr) => [
+          ...curr,
+          {
+            role: 'assistant',
+            content: result.answer,
+            tool_trace: result.tool_trace || [],
+            model_used: result.model_used || '',
+          },
+        ]);
+      }
+      const nextFiles = result.files || [];
+      setFiles(nextFiles);
+      if (nextFiles.length > 0) {
+        const preferred =
+          (selectedFile && nextFiles.includes(selectedFile) && selectedFile) ||
+          nextFiles.find((f) => f === 'src/App.jsx') ||
+          nextFiles.find((f) => f === 'index.html') ||
+          nextFiles[0];
+        await selectAndLoadFile(resolvedBuildId, preferred);
+      }
+      await refreshBuilds();
+    },
+    [refreshBuilds, selectAndLoadFile, selectedFile]
+  );
+
+  // Initialize workspace immediately so the separate bottom Terminal always has a real directory path
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const list = await refreshBuilds();
+      if (cancelled) return;
+
+      const targetProject = fromProjectParam || activeProjectId || null;
+      if (fromProjectParam) setLinkedProjectId(fromProjectParam);
+
+      const matching = targetProject
+        ? list.find((b) => b.linked_project_id === targetProject)
+        : list[0];
+
+      let activeWorkspaceId = matching?.id || null;
+      if (matching) {
+        await openBuild(matching.id);
+      } else {
+        try {
+          const created = await initAgentBuildWorkspaceRemote({
+            linkedProjectId: targetProject,
+          });
+          if (!cancelled && created?.id) {
+            activeWorkspaceId = created.id;
+            setBuildId(created.id);
+            setFiles(created.files || []);
+            await refreshBuilds();
+          }
+        } catch {
+          // Backend might be starting up
+        }
+      }
+
+      if (
+        fromProjectParam &&
+        autoBuildParam === '1' &&
+        !autoBuildTriggeredRef.current &&
+        !cancelled
+      ) {
+        autoBuildTriggeredRef.current = true;
+        setSearchParams({ fromProject: fromProjectParam }, { replace: true });
+        setError('');
+        setBusy(true);
+        try {
+          const res = await buildFromBriefRemote(fromProjectParam, {
+            buildId: activeWorkspaceId,
+          });
+          if (!cancelled) await applyAgentResult(res);
+        } catch (err) {
+          if (!cancelled) {
+            setError(
+              err?.response?.data?.detail ||
+                err.message ||
+                'Failed to generate application from brief.'
+            );
+          }
+        } finally {
+          if (!cancelled) setBusy(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fromProjectParam]);
+  }, [fromProjectParam, autoBuildParam]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, busy]);
 
-  const handleSelectFile = async (filePath) => {
-    if (!buildId) return;
-    setSelectedFile(filePath);
-    setEditingFile(false);
-    setPreviewHtml(false);
-    setLoadingFile(true);
-    setError('');
-    try {
-      const res = await readGeneratedFileRemote(buildId, filePath);
-      const text = res.content || '';
-      setFileContent(text);
-      setFileDraft(text);
-    } catch (err) {
-      setError(err?.response?.data?.detail || 'Could not load generated file.');
-    } finally {
-      setLoadingFile(false);
+  useEffect(() => {
+    if (!buildId) {
+      setProcStatus(null);
+      return;
     }
-  };
+    fetchBuildProcessStatusRemote(buildId)
+      .then(setProcStatus)
+      .catch(() => setProcStatus(null));
+  }, [buildId]);
 
-  const handleSaveFile = async () => {
+  const handleSaveFile = useCallback(async () => {
     if (!buildId || !selectedFile || savingFile) return;
     setSavingFile(true);
     setError('');
     try {
       const res = await writeGeneratedFileRemote(buildId, selectedFile, fileDraft);
       setFileContent(fileDraft);
-      setEditingFile(false);
-      if (Array.isArray(res.files)) {
-        setFiles(res.files);
-      }
+      if (Array.isArray(res.files)) setFiles(res.files);
     } catch (err) {
-      setError(err?.response?.data?.detail || 'Could not save file changes.');
+      setError(err?.response?.data?.detail || 'Could not save file.');
     } finally {
       setSavingFile(false);
     }
-  };
+  }, [buildId, selectedFile, fileDraft, savingFile]);
 
-  const resetProject = () => {
-    setBuildId(null);
-    setMessages([]);
-    setFiles([]);
-    setSelectedFile(null);
-    setFileContent('');
-    setEditingFile(false);
-    setPreviewHtml(false);
+  const handleCreateNewFile = async (e) => {
+    e.preventDefault();
+    const clean = newFileName.trim().replace(/^\/+/, '');
+    if (!clean || !buildId) return;
     setError('');
-    setInput('');
-    if (fromProjectParam) {
-      setSearchParams({});
+    try {
+      const res = await writeGeneratedFileRemote(buildId, clean, '');
+      setCreatingFile(false);
+      setNewFileName('');
+      if (Array.isArray(res.files)) setFiles(res.files);
+      await selectAndLoadFile(buildId, clean);
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Could not create file.');
     }
   };
 
-  const applyAgentResult = async (result, fallbackUserMsg) => {
-    const resolvedBuildId = result.build_id || result.project_id;
-    setBuildId(resolvedBuildId);
-    if (result.linked_project_id) {
-      setLinkedProjectId(result.linked_project_id);
-    }
-    const buildRecord = result.build;
-    if (buildRecord?.messages) {
-      setMessages(buildRecord.messages);
-    } else {
-      setMessages((current) => [
-        ...current,
-        {
-          role: 'assistant',
-          content: result.answer,
-          tool_trace: result.tool_trace || [],
-          model_used: result.model_used || '',
-        },
-      ]);
-    }
-    const nextFiles = result.files || [];
-    setFiles(nextFiles);
-    if (nextFiles.length > 0 && (!selectedFile || !nextFiles.includes(selectedFile))) {
-      const preferred =
-        nextFiles.find((f) => f === 'index.html') ||
-        nextFiles.find((f) => f === 'README.md') ||
-        nextFiles[0];
-      if (preferred) {
-        try {
-          const loaded = await readGeneratedFileRemote(resolvedBuildId, preferred);
-          setSelectedFile(preferred);
-          setFileContent(loaded.content || '');
-          setFileDraft(loaded.content || '');
-        } catch {
-          // Ignore file preview fetch error during chat turn
-        }
-      }
-    }
-    await refreshBuilds();
-    if (!buildRecord && fallbackUserMsg) {
-      // Fallback handled above
+  const handleCreateNewWorkspace = async () => {
+    setError('');
+    try {
+      const created = await initAgentBuildWorkspaceRemote({
+        linkedProjectId: linkedProjectId || null,
+      });
+      setBuildId(created.id);
+      setMessages([]);
+      setFiles([]);
+      setOpenTabs([]);
+      setSelectedFile(null);
+      setFileContent('');
+      setFileDraft('');
+      await refreshBuilds();
+    } catch (err) {
+      setError(err?.response?.data?.detail || err.message);
     }
   };
 
@@ -238,11 +374,10 @@ export default function CodeBuilderPage() {
       role: m.role,
       content: m.content,
     }));
-    setMessages((current) => [...current, { role: 'user', content: message }]);
+    setMessages((curr) => [...curr, { role: 'user', content: message }]);
     setInput('');
     setError('');
     setBusy(true);
-
     try {
       const result = await chatWithCodeAgentRemote({
         message,
@@ -250,12 +385,12 @@ export default function CodeBuilderPage() {
         linkedProjectId: linkedProjectId || null,
         history,
       });
-      await applyAgentResult(result, message);
-    } catch (requestError) {
+      await applyAgentResult(result);
+    } catch (err) {
       setError(
-        requestError.response?.data?.detail ||
-          requestError.message ||
-          'The code agent could not complete this request.'
+        err?.response?.data?.detail ||
+          err.message ||
+          'The coding agent encountered an error.'
       );
     } finally {
       setBusy(false);
@@ -267,14 +402,12 @@ export default function CodeBuilderPage() {
     setError('');
     setBusy(true);
     try {
-      const result = await buildFromBriefRemote(linkedProjectId, {
-        buildId,
-      });
+      const result = await buildFromBriefRemote(linkedProjectId, { buildId });
       await applyAgentResult(result);
-    } catch (requestError) {
+    } catch (err) {
       setError(
-        requestError.response?.data?.detail ||
-          requestError.message ||
+        err?.response?.data?.detail ||
+          err.message ||
           'Failed to generate code from brief.'
       );
     } finally {
@@ -288,6 +421,8 @@ export default function CodeBuilderPage() {
     setError('');
     setPipelineEvents([]);
     setPipelineRunning(true);
+    setTerminalOpen(true);
+    setBottomTab('output');
     try {
       const started = await startEngineeringPipelineRemote(linkedProjectId, {
         executeInSandbox: true,
@@ -315,7 +450,7 @@ export default function CodeBuilderPage() {
               .catch(() => {});
           }
         } catch {
-          // Ignore malformed SSE frames
+          // Ignore malformed frame
         }
       };
 
@@ -327,8 +462,31 @@ export default function CodeBuilderPage() {
         setPipelineRunning(false);
       };
     } catch (err) {
-      setError(err?.response?.data?.detail || err.message || 'Could not start engineering pipeline.');
+      setError(err?.response?.data?.detail || err.message || 'Could not start pipeline.');
       setPipelineRunning(false);
+    }
+  };
+
+  const handleProcessAction = async (action) => {
+    if (!buildId || procBusy) return;
+    setProcBusy(true);
+    setError('');
+    try {
+      const next =
+        action === 'start'
+          ? await startBuildProcessRemote(buildId)
+          : action === 'restart'
+            ? await restartBuildProcessRemote(buildId)
+            : await stopBuildProcessRemote(buildId);
+      setProcStatus(next);
+      if (next.running) {
+        if (workbenchView === 'code') setWorkbenchView('split');
+        setPreviewKey((k) => k + 1);
+      }
+    } catch (err) {
+      setError(err?.response?.data?.detail || err.message || 'Preview server error.');
+    } finally {
+      setProcBusy(false);
     }
   };
 
@@ -336,58 +494,103 @@ export default function CodeBuilderPage() {
     e.stopPropagation();
     try {
       await deleteAgentBuildRemote(targetId);
+      const remaining = await refreshBuilds();
       if (targetId === buildId) {
-        resetProject();
+        if (remaining.length > 0) {
+          await openBuild(remaining[0].id);
+        } else {
+          await handleCreateNewWorkspace();
+        }
       }
-      await refreshBuilds();
     } catch (err) {
       setError(err?.response?.data?.detail || err.message);
     }
   };
 
-  return (
-    <div className="flex h-full min-h-0 flex-col bg-[#F8F9FC]">
-      {/* Top Toolbar */}
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-[#E7EAF2] bg-white px-5 gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#405CF5]/10 text-[#405CF5]">
-            <Code2 className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-sm font-semibold text-[#172033]">
-              Agentic Code Studio
-            </h1>
-            <p className="truncate text-[11px] text-[#8C96AA]">
-              {capabilities
-                ? `${
-                    capabilities.mcp_servers?.map((s) => s.name).join(' + ') ||
-                    'MCP workspace'
-                  }${
-                    capabilities.ai?.active_model
-                      ? ` · ${capabilities.ai.active_model}`
-                      : ''
-                  }`
-                : 'Connecting to backend runtime...'}
-            </p>
-          </div>
-        </div>
+  const closeTab = (e, tabPath) => {
+    e.stopPropagation();
+    const nextTabs = openTabs.filter((t) => t !== tabPath);
+    setOpenTabs(nextTabs);
+    if (selectedFile === tabPath) {
+      if (nextTabs.length > 0) {
+        selectAndLoadFile(buildId, nextTabs[nextTabs.length - 1]);
+      } else {
+        setSelectedFile(null);
+      }
+    }
+  };
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 rounded-lg border border-[#E7EAF2] bg-[#F8F9FC] px-2.5 py-1">
-            <Link2 className="h-3.5 w-3.5 text-[#405CF5]" />
+  const isDirty = selectedFile && fileDraft !== fileContent;
+  const htmlFallbackDoc =
+    selectedFile?.endsWith('.html') ? fileDraft : null;
+
+  return (
+    <div className="flex h-full min-h-0 w-full flex-col bg-[#0D1117] text-[#E6EDF3]">
+      {/* Antigravity Top IDE Titlebar */}
+      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#21262D] bg-[#161B22] px-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => setExplorerOpen((v) => !v)}
+            title="Toggle Explorer"
+            className={`rounded p-1.5 transition-colors ${
+              explorerOpen ? 'bg-[#21262D] text-[#58A6FF]' : 'text-[#8B949E] hover:text-white'
+            }`}
+          >
+            <PanelLeft className="h-4 w-4" />
+          </button>
+          <div className="flex items-center gap-2 min-w-0">
+            <Code2 className="h-4 w-4 shrink-0 text-[#58A6FF]" />
+            <span className="truncate text-xs font-semibold tracking-tight text-white">
+              BriefMind Studio
+            </span>
+            {buildId && (
+              <span className="hidden rounded bg-[#21262D] px-1.5 py-0.5 font-mono text-[10px] text-[#8B949E] sm:inline">
+                {buildId}
+              </span>
+            )}
+          </div>
+
+          <div className="ml-2 flex items-center gap-1.5 rounded-md border border-[#30363D] bg-[#0D1117] px-2 py-1">
+            <Link2 className="h-3.5 w-3.5 text-[#58A6FF]" />
             <select
               aria-label="Link BriefMind Project"
               value={linkedProjectId}
               onChange={(e) => setLinkedProjectId(e.target.value)}
-              className="max-w-[190px] truncate bg-transparent text-xs font-medium text-[#172033] focus:outline-none"
+              className="max-w-[180px] truncate bg-[#0D1117] text-[11px] font-medium text-[#E6EDF3] focus:outline-none"
             >
-              <option value="">No linked brief (standalone)</option>
+              <option value="">Standalone workspace</option>
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.title} ({p.clarity_score}%)
                 </option>
               ))}
             </select>
+          </div>
+        </div>
+
+        {/* Center Workbench View Switcher + Run Controls */}
+        <div className="flex items-center gap-1.5">
+          <div className="hidden items-center rounded-md border border-[#30363D] bg-[#0D1117] p-0.5 md:flex">
+            {[
+              ['code', 'Editor', Code2],
+              ['split', 'Split', Columns2],
+              ['preview', 'Preview', Globe],
+            ].map(([mode, label, Icon]) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setWorkbenchView(mode)}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
+                  workbenchView === mode
+                    ? 'bg-[#21262D] text-white'
+                    : 'text-[#8B949E] hover:text-white'
+                }`}
+              >
+                <Icon className="h-3 w-3" />
+                <span>{label}</span>
+              </button>
+            ))}
           </div>
 
           {linkedProjectId && (
@@ -396,437 +599,678 @@ export default function CodeBuilderPage() {
                 type="button"
                 disabled={busy || pipelineRunning}
                 onClick={handleGenerateFromBrief}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#8B7CF6] px-3 py-2 text-xs font-semibold text-white hover:opacity-95 disabled:opacity-50"
+                className="inline-flex items-center gap-1 rounded-md bg-[#6366F1] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#5558E6] disabled:opacity-45"
               >
-                <Wand2 className="h-3.5 w-3.5" />
-                <span>Generate from Brief</span>
+                {busy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5" />
+                )}
+                <span>{busy ? 'Building...' : 'Generate App'}</span>
               </button>
               <button
                 type="button"
                 disabled={busy || pipelineRunning}
                 onClick={handleRunFullPipeline}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                title="Run Phase B/C multi-agent pipeline with live SSE stream"
+                className="hidden items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-45 xl:inline-flex"
               >
-                <Play className="h-3.5 w-3.5" />
-                <span>{pipelineRunning ? 'Pipeline Running...' : 'Run Phase B/C Pipeline (SSE)'}</span>
+                <Radio className="h-3 w-3" />
+                <span>{pipelineRunning ? 'Pipeline...' : 'Pipeline (SSE)'}</span>
               </button>
             </>
+          )}
+
+          {!procStatus?.running ? (
+            <button
+              type="button"
+              disabled={!buildId || procBusy || files.length === 0}
+              onClick={() => handleProcessAction('start')}
+              title="Start live preview server"
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+            >
+              <Play className="h-3 w-3" />
+              <span className="hidden sm:inline">{procBusy ? 'Starting...' : 'Run App'}</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={procBusy}
+                onClick={() => handleProcessAction('restart')}
+                title="Restart preview server"
+                className="rounded-md border border-[#30363D] bg-[#21262D] p-1 text-[#E6EDF3] hover:bg-[#30363D]"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={procBusy}
+                onClick={() => handleProcessAction('stop')}
+                title="Stop preview server"
+                className="rounded-md bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+              >
+                <Square className="h-3 w-3" />
+              </button>
+            </div>
           )}
 
           {buildId && files.length > 0 && (
             <a
               href={getAgentProjectZipUrl(buildId)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#405CF5] px-3 py-2 text-xs font-semibold text-white hover:bg-[#344EDB]"
+              title="Download workspace ZIP"
+              className="inline-flex items-center gap-1 rounded-md border border-[#30363D] bg-[#21262D] px-2 py-1 text-[11px] font-medium text-[#E6EDF3] hover:bg-[#30363D]"
             >
-              <Download className="h-3.5 w-3.5" />
-              <span>Download ZIP</span>
+              <Download className="h-3.5 w-3.5 text-[#58A6FF]" />
+              <span className="hidden lg:inline">ZIP</span>
             </a>
           )}
 
           <button
             type="button"
-            onClick={resetProject}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E7EAF2] bg-white px-3 py-2 text-xs font-medium text-[#4D5871] hover:bg-[#F8F9FC]"
+            onClick={() => setTerminalOpen((v) => !v)}
+            title="Toggle Separate Bottom Terminal"
+            className={`rounded p-1.5 transition-colors ${
+              terminalOpen ? 'bg-[#21262D] text-[#58A6FF]' : 'text-[#8B949E] hover:text-white'
+            }`}
           >
-            <Plus className="h-3.5 w-3.5" />
-            <span>New build</span>
+            <TerminalIcon className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAgentPanelOpen((v) => !v)}
+            title="Toggle Agent Co-Pilot"
+            className={`rounded p-1.5 transition-colors ${
+              agentPanelOpen ? 'bg-[#21262D] text-[#58A6FF]' : 'text-[#8B949E] hover:text-white'
+            }`}
+          >
+            <PanelRight className="h-4 w-4" />
           </button>
         </div>
       </header>
 
-      {pipelineJob && (
-        <div className="border-b border-[#E7EAF2] bg-white px-5 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#172033]">
-              <Radio
-                className={`h-3.5 w-3.5 ${
-                  pipelineRunning ? 'animate-pulse text-emerald-600' : 'text-[#405CF5]'
-                }`}
-              />
-              <span>
-                Engineering Pipeline ({pipelineJob.job_id}) · Status:{' '}
-                <strong className="uppercase">{pipelineJob.status}</strong>
+      {/* Main 3-Column Antigravity IDE Body */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* 1. LEFT EXPLORER SIDEBAR */}
+        {explorerOpen && (
+          <aside className="flex w-56 shrink-0 flex-col border-r border-[#21262D] bg-[#161B22]">
+            <div className="flex items-center justify-between border-b border-[#21262D] px-3 py-2">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#8B949E]">
+                Explorer ({files.length})
               </span>
-            </div>
-            <div className="flex items-center gap-2">
-              {!pipelineRunning && pipelineJob.job_id && (
-                <a
-                  href={getPipelineDeliveryZipUrl(pipelineJob.job_id)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#405CF5] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#344EDB]"
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  title="New file"
+                  onClick={() => setCreatingFile((v) => !v)}
+                  className="rounded p-1 text-[#8B949E] hover:bg-[#21262D] hover:text-white"
                 >
-                  <Download className="h-3 w-3" />
-                  <span>Delivery ZIP + Traceability Report</span>
-                </a>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  eventSourceRef.current?.close();
-                  setPipelineJob(null);
-                  setPipelineEvents([]);
-                  setPipelineRunning(false);
-                }}
-                className="text-[11px] text-[#647087] hover:text-[#172033]"
-              >
-                Dismiss
-              </button>
-            </div>
-          </div>
-          {pipelineEvents.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {pipelineEvents.map((ev) => (
-                <span
-                  key={ev.seq}
-                  className="rounded-md bg-[#F5F7FB] px-2 py-0.5 font-mono text-[11px] text-[#34415A]"
+                  <FilePlus2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="New workspace"
+                  onClick={handleCreateNewWorkspace}
+                  className="rounded p-1 text-[#8B949E] hover:bg-[#21262D] hover:text-white"
                 >
-                  #{ev.seq} {ev.stage}
-                  {ev.data?.role ? `:${ev.data.role}` : ''}
-                  {ev.data?.status ? ` (${ev.data.status})` : ''}
-                </span>
-              ))}
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
-          )}
-          {pipelineJob.error && (
-            <p className="mt-1.5 text-xs text-rose-700">{pipelineJob.error}</p>
-          )}
-        </div>
-      )}
 
-      <div className="flex min-h-0 flex-1">
-        {/* Left Sidebar: Saved Builds & Linked Brief Context */}
-        <aside className="hidden w-60 shrink-0 flex-col border-r border-[#E7EAF2] bg-white xl:flex">
-          <div className="border-b border-[#E7EAF2] px-4 py-3">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#172033]">
-              <FolderGit2 className="h-3.5 w-3.5 text-[#405CF5]" />
-              <span>Saved Builds</span>
-            </div>
-          </div>
-          <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
-            {loadingBuilds && builds.length === 0 ? (
-              <p className="px-2 py-2 text-xs text-[#8C96AA]">Loading builds...</p>
-            ) : builds.length === 0 ? (
-              <p className="px-2 py-2 text-xs text-[#8C96AA]">
-                No saved builds yet. Start a prompt or generate from a brief.
-              </p>
-            ) : (
-              builds.map((item) => {
-                const active = item.id === buildId;
-                return (
-                  <div
-                    key={item.id}
-                    onClick={() => openBuild(item.id)}
-                    className={`group flex cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors ${
-                      active
-                        ? 'bg-[#405CF5]/10 font-medium text-[#405CF5]'
-                        : 'text-[#4D5871] hover:bg-[#F8F9FC] hover:text-[#172033]'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate">{item.title}</p>
-                      <p className="text-[10px] text-[#8C96AA]">
-                        {item.files?.length || 0} files
-                        {item.linked_project_id ? ' · Brief-linked' : ''}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      title="Delete build"
-                      onClick={(e) => handleDeleteBuild(e, item.id)}
-                      className="rounded-md p-1 text-[#8C96AA] opacity-0 group-hover:opacity-100 hover:bg-rose-50 hover:text-rose-600"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
-                  </div>
-                );
-              })
+            {creatingFile && (
+              <form onSubmit={handleCreateNewFile} className="border-b border-[#21262D] p-2">
+                <input
+                  autoFocus
+                  type="text"
+                  value={newFileName}
+                  onChange={(e) => setNewFileName(e.target.value)}
+                  placeholder="src/Component.jsx"
+                  className="w-full rounded border border-[#58A6FF] bg-[#0D1117] px-2 py-1 font-mono text-[11px] text-white focus:outline-none"
+                />
+              </form>
             )}
-          </div>
 
-          {linkedProject && (
-            <div className="border-t border-[#E7EAF2] bg-[#F8F9FC] p-3.5">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-semibold text-[#172033]">Linked Brief</span>
-                <span className="font-semibold text-[#405CF5]">
-                  {linkedProject.clarity_score}%
+            <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+              {files.length === 0 ? (
+                <p className="px-2 py-3 text-[11px] leading-relaxed text-[#8B949E]">
+                  Empty workspace. Ask the AI agent on the right or click{' '}
+                  <strong className="text-white">Generate App</strong>.
+                </p>
+              ) : (
+                files.map((file) => {
+                  const active = file === selectedFile;
+                  return (
+                    <button
+                      key={file}
+                      type="button"
+                      onClick={() => selectAndLoadFile(buildId, file)}
+                      className={`flex w-full items-center gap-2 rounded px-2 py-1 text-left font-mono text-[11.5px] transition-colors ${
+                        active
+                          ? 'bg-[#1F6FEB]/25 text-[#58A6FF]'
+                          : 'text-[#C9D1D9] hover:bg-[#21262D]'
+                      }`}
+                    >
+                      <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[#58A6FF]" />
+                      <span className="truncate" title={file}>
+                        {file}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Saved Workspaces Switcher */}
+            <div className="border-t border-[#21262D]">
+              <div className="flex items-center justify-between px-3 py-1.5">
+                <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-[#8B949E]">
+                  <FolderGit2 className="h-3 w-3 text-[#58A6FF]" />
+                  Workspaces ({builds.length})
                 </span>
               </div>
-              <p className="mt-1 truncate text-xs font-medium text-[#4D5871]">
-                {linkedProject.title}
-              </p>
-              <p className="mt-0.5 text-[10px] text-[#8C96AA]">
-                {linkedProject.requirements.length} requirements ·{' '}
-                {linkedProject.sections.length}/12 brief sections
-              </p>
-              <button
-                type="button"
-                onClick={() => navigate(`/brief/${linkedProject.id}`)}
-                className="mt-2 text-[11px] font-semibold text-[#405CF5] hover:underline"
-              >
-                Open brief document →
-              </button>
-            </div>
-          )}
-        </aside>
-
-        {/* Center Chat Stream */}
-        <section className="flex min-w-0 flex-1 flex-col">
-          <div className="flex-1 overflow-y-auto px-5 py-6">
-            <div className="mx-auto max-w-3xl space-y-5">
-              {messages.length === 0 ? (
-                <div className="mx-auto max-w-2xl pt-8 text-center">
-                  <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#405CF5]/10 text-[#405CF5]">
-                    <Sparkles className="h-6 w-6" />
-                  </div>
-                  <h2 className="text-2xl font-semibold tracking-tight text-[#172033]">
-                    {linkedProject
-                      ? `Build "${linkedProject.title}"`
-                      : 'What should the Agent build?'}
-                  </h2>
-                  <p className="mt-2 text-sm leading-6 text-[#647087]">
-                    {linkedProject
-                      ? 'The LangGraph agent can read your verified requirements and 12-section Engineering Brief via MCP, then write complete runnable files.'
-                      : 'Link a BriefMind project above or describe an app from scratch. The agent executes MCP tools to create and refine files.'}
-                  </p>
-
-                  {linkedProject && (
-                    <div className="mt-5 flex flex-wrap justify-center gap-2">
+              <div className="max-h-36 overflow-y-auto px-1.5 pb-2 space-y-0.5">
+                {builds.map((b) => {
+                  const active = b.id === buildId;
+                  return (
+                    <div
+                      key={b.id}
+                      onClick={() => openBuild(b.id)}
+                      className={`group flex cursor-pointer items-center justify-between rounded px-2 py-1 text-[11px] ${
+                        active
+                          ? 'bg-[#21262D] font-medium text-white'
+                          : 'text-[#8B949E] hover:bg-[#21262D]/60 hover:text-[#C9D1D9]'
+                      }`}
+                    >
+                      <span className="truncate">{b.title}</span>
                       <button
                         type="button"
-                        disabled={busy}
-                        onClick={handleGenerateFromBrief}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#405CF5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#344EDB]"
+                        onClick={(e) => handleDeleteBuild(e, b.id)}
+                        className="hidden rounded p-0.5 text-[#8B949E] hover:text-rose-400 group-hover:inline-block"
                       >
-                        <Wand2 className="h-3.5 w-3.5" />
-                        Generate complete app from brief
+                        <Trash2 className="h-3 w-3" />
                       </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </aside>
+        )}
+
+        {/* 2. CENTER WORKBENCH: TOP EDITOR/PREVIEW + SEPARATE BOTTOM TERMINAL */}
+        <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[#0D1117]">
+          {/* Top Half: Editor + Live Preview */}
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {/* Open Editor Tabs Bar */}
+            <div className="flex h-9 shrink-0 items-center justify-between border-b border-[#21262D] bg-[#161B22] px-2">
+              <div className="flex items-center overflow-x-auto no-scrollbar">
+                {openTabs.map((tabPath) => {
+                  const active = tabPath === selectedFile;
+                  const baseName = tabPath.split('/').pop();
+                  return (
+                    <div
+                      key={tabPath}
+                      onClick={() => selectAndLoadFile(buildId, tabPath)}
+                      className={`group flex cursor-pointer items-center gap-1.5 border-r border-[#21262D] px-3 py-1.5 font-mono text-[11.5px] ${
+                        active
+                          ? 'border-t-2 border-t-[#58A6FF] bg-[#0D1117] text-white'
+                          : 'text-[#8B949E] hover:bg-[#21262D]/50 hover:text-[#C9D1D9]'
+                      }`}
+                    >
+                      <FileCode2 className="h-3.5 w-3.5 text-[#58A6FF]" />
+                      <span>{baseName}</span>
+                      {active && isDirty && (
+                        <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => closeTab(e, tabPath)}
+                        className="rounded p-0.5 opacity-60 hover:bg-[#30363D] hover:opacity-100"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {selectedFile && (
+                <div className="flex items-center gap-1.5 pl-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(fileDraft || fileContent);
+                      setCopiedFile(true);
+                      setTimeout(() => setCopiedFile(false), 1400);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-[#30363D] bg-[#21262D] px-2 py-0.5 text-[10.5px] text-[#C9D1D9] hover:bg-[#30363D]"
+                  >
+                    {copiedFile ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    <span>Copy</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingFile || !isDirty}
+                    onClick={handleSaveFile}
+                    className="inline-flex items-center gap-1 rounded bg-[#238636] px-2.5 py-0.5 text-[10.5px] font-semibold text-white hover:bg-[#2EA043] disabled:opacity-35"
+                  >
+                    <Save className="h-3 w-3" />
+                    <span>{savingFile ? 'Saving...' : 'Save'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Editor & Preview Split Canvas */}
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              {/* Monaco Editor Pane */}
+              {workbenchView !== 'preview' && (
+                <div
+                  className={`min-h-0 flex-1 overflow-hidden bg-[#1E1E1E] ${
+                    workbenchView === 'split' ? 'border-r border-[#21262D]' : ''
+                  }`}
+                >
+                  {selectedFile ? (
+                    loadingFile ? (
+                      <div className="flex h-full items-center justify-center text-xs text-[#8B949E]">
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#58A6FF]" />
+                        Loading {selectedFile}...
+                      </div>
+                    ) : (
+                      <Editor
+                        height="100%"
+                        theme="vs-dark"
+                        path={selectedFile}
+                        language={detectMonacoLanguage(selectedFile)}
+                        value={fileDraft}
+                        onChange={(val) => setFileDraft(val ?? '')}
+                        onMount={(editor, monaco) => {
+                          editor.addCommand(
+                            monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS,
+                            () => handleSaveFile()
+                          );
+                        }}
+                        options={{
+                          minimap: { enabled: false },
+                          fontSize: 13,
+                          fontFamily:
+                            'Consolas, "Cascadia Code", ui-monospace, Menlo, monospace',
+                          wordWrap: 'on',
+                          scrollBeyondLastLine: false,
+                          automaticLayout: true,
+                          padding: { top: 10 },
+                        }}
+                      />
+                    )
+                  ) : (
+                    <div className="flex h-full flex-col items-center justify-center p-6 text-center">
+                      <Code2 className="mb-3 h-10 w-10 text-[#30363D]" />
+                      <p className="text-sm font-medium text-[#C9D1D9]">
+                        Antigravity Code Workbench
+                      </p>
+                      <p className="mt-1 max-w-sm text-xs text-[#8B949E]">
+                        {linkedProject
+                          ? `Ready to build "${linkedProject.title}". Click Generate App in the top bar or describe changes in the AI panel.`
+                          : 'Select a file in the Explorer, create a new file, or prompt the Agentic AI on the right.'}
+                      </p>
+                      {linkedProjectId && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={handleGenerateFromBrief}
+                          className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#6366F1] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5558E6] disabled:opacity-45"
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Wand2 className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {busy
+                              ? 'Generating application...'
+                              : `Generate "${linkedProject?.title || 'App'}" from Brief`}
+                          </span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
-              ) : (
-                messages.map((item, index) => (
-                  <div
-                    key={`${item.role}-${index}`}
-                    className={`flex ${item.role === 'user' ? 'justify-end' : 'justify-start'}`}
-                  >
-                    {item.role === 'user' ? (
-                      <p className="max-w-[85%] whitespace-pre-wrap rounded-2xl bg-[#EEF1FA] px-4 py-3 text-sm leading-6 text-[#172033]">
-                        {item.content}
-                      </p>
-                    ) : (
-                      <div className="w-full max-w-[94%] rounded-2xl border border-[#E7EAF2] bg-white px-5 py-4 shadow-[0_2px_10px_rgba(23,32,51,0.03)]">
-                        <AgentToolTrace
-                          toolTrace={item.tool_trace}
-                          modelUsed={item.model_used}
-                        />
-                        <div className="markdown-body">
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                            {item.content}
-                          </ReactMarkdown>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))
               )}
 
+              {/* Live Application Preview Pane */}
+              {workbenchView !== 'code' && (
+                <div className="flex min-h-0 flex-1 flex-col bg-[#0D1117]">
+                  <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[#21262D] bg-[#161B22] px-2.5 text-[11px]">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          procStatus?.running ? 'bg-emerald-400' : 'bg-slate-500'
+                        }`}
+                      />
+                      <span className="truncate font-mono text-[#8B949E]">
+                        {procStatus?.running && buildId
+                          ? getBuildPreviewUrl(buildId)
+                          : htmlFallbackDoc
+                            ? `Static preview: ${selectedFile}`
+                            : 'Preview server stopped'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {procStatus?.running && buildId && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewKey((k) => k + 1)}
+                            title="Reload iframe"
+                            className="rounded p-1 text-[#8B949E] hover:bg-[#21262D] hover:text-white"
+                          >
+                            <RotateCw className="h-3 w-3" />
+                          </button>
+                          <a
+                            href={getBuildPreviewUrl(buildId)}
+                            target="_blank"
+                            rel="noreferrer"
+                            title="Open in new browser tab"
+                            className="rounded p-1 text-[#8B949E] hover:bg-[#21262D] hover:text-white"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {procStatus?.running && buildId ? (
+                    <iframe
+                      key={previewKey}
+                      title={`Live preview ${buildId}`}
+                      src={getBuildPreviewUrl(buildId)}
+                      sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                      className="min-h-0 flex-1 w-full bg-white"
+                    />
+                  ) : htmlFallbackDoc ? (
+                    <iframe
+                      title={`Static preview ${selectedFile}`}
+                      srcDoc={htmlFallbackDoc}
+                      sandbox="allow-scripts"
+                      className="min-h-0 flex-1 w-full bg-white"
+                    />
+                  ) : (
+                    <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+                      <Globe className="mb-2 h-8 w-8 text-[#58A6FF]" />
+                      <p className="text-xs font-medium text-[#C9D1D9]">
+                        Live Application Preview
+                      </p>
+                      <p className="mt-1 max-w-xs text-[11px] text-[#8B949E]">
+                        Click <strong className="text-white">Run App</strong> in the
+                        top bar to start Vite HMR / HTTP server and preview your app.
+                      </p>
+                      {buildId && files.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={procBusy}
+                          onClick={() => handleProcessAction('start')}
+                          className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          <span>{procBusy ? 'Starting...' : 'Start Preview Server'}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* SEPARATE BOTTOM TERMINAL & OUTPUT PANEL (Always separate underneath Monaco!) */}
+          {terminalOpen && (
+            <div
+              className={`flex shrink-0 flex-col border-t border-[#30363D] bg-[#0B1120] ${
+                terminalTall ? 'h-[52%]' : 'h-60'
+              }`}
+            >
+              <div className="flex h-8 shrink-0 items-center justify-between border-b border-[#1E293B] bg-[#161B22] px-3">
+                <div className="flex items-center gap-4 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setBottomTab('terminal')}
+                    className={`border-b-2 py-1.5 uppercase tracking-wider ${
+                      bottomTab === 'terminal'
+                        ? 'border-[#58A6FF] text-white'
+                        : 'border-transparent text-[#8B949E] hover:text-white'
+                    }`}
+                  >
+                    Terminal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBottomTab('output')}
+                    className={`border-b-2 py-1.5 uppercase tracking-wider ${
+                      bottomTab === 'output'
+                        ? 'border-[#58A6FF] text-white'
+                        : 'border-transparent text-[#8B949E] hover:text-white'
+                    }`}
+                  >
+                    Output &amp; Pipeline{' '}
+                    {pipelineEvents.length > 0 ? `(${pipelineEvents.length})` : ''}
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setTerminalTall((v) => !v)}
+                    title={terminalTall ? 'Restore panel height' : 'Maximize panel'}
+                    className="rounded p-1 text-[#8B949E] hover:bg-[#21262D] hover:text-white"
+                  >
+                    {terminalTall ? (
+                      <Minimize2 className="h-3.5 w-3.5" />
+                    ) : (
+                      <Maximize2 className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTerminalOpen(false)}
+                    title="Hide terminal panel"
+                    className="rounded p-1 text-[#8B949E] hover:bg-[#21262D] hover:text-white"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {bottomTab === 'terminal' ? (
+                buildId ? (
+                  <BuildTerminal buildId={buildId} fullHeight />
+                ) : (
+                  <div className="flex flex-1 items-center justify-center text-xs text-[#8B949E]">
+                    <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin text-[#58A6FF]" />
+                    Initializing isolated workspace terminal...
+                  </div>
+                )
+              ) : (
+                <div className="flex-1 overflow-y-auto p-3 font-mono text-xs text-[#C9D1D9] space-y-1.5">
+                  {pipelineJob && (
+                    <div className="flex items-center justify-between rounded border border-[#30363D] bg-[#161B22] px-3 py-2">
+                      <span>
+                        Job <strong>{pipelineJob.job_id}</strong> · Status:{' '}
+                        <strong className="uppercase text-[#58A6FF]">
+                          {pipelineJob.status}
+                        </strong>
+                      </span>
+                      {!pipelineRunning && pipelineJob.job_id && (
+                        <a
+                          href={getPipelineDeliveryZipUrl(pipelineJob.job_id)}
+                          className="rounded bg-[#238636] px-2.5 py-1 text-[11px] font-sans font-semibold text-white"
+                        >
+                          Download Delivery ZIP + Report
+                        </a>
+                      )}
+                    </div>
+                  )}
+                  {pipelineEvents.map((ev) => (
+                    <div key={ev.seq} className="text-[11.5px] text-slate-300">
+                      <span className="text-[#58A6FF]">[{ev.stage}]</span>{' '}
+                      {JSON.stringify(ev.data)}
+                    </div>
+                  ))}
+                  {(procStatus?.logs || []).map((line, i) => (
+                    <div key={i} className="text-[11px] text-slate-400">
+                      {line}
+                    </div>
+                  ))}
+                  {!pipelineJob && (!procStatus?.logs || procStatus.logs.length === 0) && (
+                    <p className="text-[#8B949E]">
+                      Preview server logs and SSE pipeline traces will stream here.
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {!terminalOpen && (
+            <button
+              type="button"
+              onClick={() => setTerminalOpen(true)}
+              className="flex h-6 shrink-0 items-center gap-1.5 border-t border-[#21262D] bg-[#161B22] px-3 text-[11px] text-[#8B949E] hover:text-white"
+            >
+              <ChevronUp className="h-3 w-3" />
+              <TerminalIcon className="h-3 w-3 text-[#58A6FF]" />
+              <span>Open Terminal</span>
+            </button>
+          )}
+        </section>
+
+        {/* 3. RIGHT ANTIGRAVITY AGENT CO-PILOT PANEL */}
+        {agentPanelOpen && (
+          <aside className="flex w-[380px] shrink-0 flex-col border-l border-[#21262D] bg-[#161B22]">
+            <div className="flex items-center justify-between border-b border-[#21262D] px-3.5 py-2.5">
+              <div className="flex items-center gap-2">
+                <Bot className="h-4 w-4 text-[#58A6FF]" />
+                <span className="text-xs font-semibold text-white">
+                  Antigravity Agent
+                </span>
+              </div>
+              <span className="truncate font-mono text-[10px] text-[#8B949E]">
+                {capabilities?.ai?.active_model || 'multi-model'}
+              </span>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+              {messages.length === 0 && !busy && (
+                <div className="rounded-xl border border-[#30363D] bg-[#0D1117] p-4 text-xs">
+                  <div className="mb-2 flex items-center gap-1.5 font-semibold text-white">
+                    <Sparkles className="h-4 w-4 text-[#58A6FF]" />
+                    <span>
+                      {linkedProject
+                        ? `Linked: ${linkedProject.title}`
+                        : 'Agentic Code Builder'}
+                    </span>
+                  </div>
+                  <p className="leading-relaxed text-[#8B949E]">
+                    {linkedProject
+                      ? `${linkedProject.requirements.length} verified requirements (${linkedProject.clarity_score}% clarity). Click Generate App or ask for specific features below.`
+                      : 'Describe any web application or change. The agent writes directly into your workspace and updates Monaco + Terminal live.'}
+                  </p>
+                </div>
+              )}
+
+              {messages.map((item, idx) => (
+                <div
+                  key={`${item.role}-${idx}`}
+                  className={`flex ${
+                    item.role === 'user' ? 'justify-end' : 'justify-start'
+                  }`}
+                >
+                  {item.role === 'user' ? (
+                    <div className="max-w-[88%] rounded-2xl bg-[#1F6FEB] px-3.5 py-2 text-xs leading-relaxed text-white">
+                      {item.content}
+                    </div>
+                  ) : (
+                    <div className="w-full rounded-xl border border-[#30363D] bg-[#0D1117] p-3 text-xs text-[#E6EDF3]">
+                      <AgentToolTrace
+                        toolTrace={item.tool_trace}
+                        modelUsed={item.model_used}
+                      />
+                      <div className="markdown-body prose-invert text-xs leading-relaxed">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                          {item.content}
+                        </ReactMarkdown>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+
               {busy && (
-                <div className="flex items-center gap-2 text-xs text-[#647087]">
-                  <Loader2 className="h-4 w-4 animate-spin text-[#405CF5]" />
-                  <span>
-                    LangGraph agent is inspecting specs &amp; writing project files via MCP...
-                  </span>
+                <div className="flex items-center gap-2 rounded-xl border border-[#30363D] bg-[#0D1117] px-3 py-2.5 text-xs text-[#58A6FF]">
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+                  <span>Agent is reading specs &amp; writing workspace files...</span>
                 </div>
               )}
 
               {error && (
                 <div
                   role="alert"
-                  className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
+                  className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-300"
                 >
                   {error}
                 </div>
               )}
-              <div ref={bottomRef} />
-            </div>
-          </div>
 
-          <div className="border-t border-[#E7EAF2] bg-white px-5 py-4">
-            <div className="mx-auto max-w-3xl rounded-2xl border border-[#DDE2EE] bg-white p-3 shadow-[0_3px_15px_rgba(23,32,51,0.05)] focus-within:border-[#405CF5]/50">
-              <textarea
-                rows={2}
-                value={input}
-                onChange={(event) => setInput(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey) {
-                    event.preventDefault();
-                    sendMessage();
+              <div ref={chatEndRef} />
+            </div>
+
+            {/* Agent Prompt Box */}
+            <div className="border-t border-[#21262D] p-3">
+              <div className="rounded-xl border border-[#30363D] bg-[#0D1117] p-2.5 focus-within:border-[#58A6FF]">
+                <textarea
+                  rows={2}
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      sendMessage();
+                    }
+                  }}
+                  placeholder={
+                    linkedProject
+                      ? `Ask agent to build or refine "${linkedProject.title}"...`
+                      : 'Ask agent to build an app, add components, fix bugs...'
                   }
-                }}
-                placeholder={
-                  linkedProject
-                    ? `Ask the agent to build or update "${linkedProject.title}"...`
-                    : 'Describe what to build or change...'
-                }
-                className="w-full resize-none bg-transparent px-1 text-sm leading-6 text-[#172033] placeholder-[#8C96AA] focus:outline-none"
-              />
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-[11px] text-[#8C96AA]">
-                  Agentic files stay scoped to the workspace; download ZIP when ready.
-                </span>
-                <button
-                  type="button"
-                  disabled={!input.trim() || busy}
-                  onClick={() => sendMessage()}
-                  aria-label="Send message"
-                  className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#405CF5] text-white hover:bg-[#344EDB] disabled:opacity-35"
-                >
-                  {busy ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <ArrowUp className="h-4 w-4" />
-                  )}
-                </button>
+                  className="w-full resize-none bg-transparent text-xs leading-relaxed text-white placeholder-[#8B949E] focus:outline-none"
+                />
+                <div className="mt-1.5 flex items-center justify-between">
+                  <span className="text-[10px] text-[#8B949E]">
+                    Enter to send · Shift+Enter newline
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!input.trim() || busy}
+                    onClick={() => sendMessage()}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#1F6FEB] text-white hover:bg-[#388BFD] disabled:opacity-35"
+                  >
+                    {busy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        </section>
-
-        {/* Right File Explorer + Live Code Inspector */}
-        <aside className="hidden w-96 shrink-0 flex-col border-l border-[#E7EAF2] bg-white lg:flex">
-          <div className="border-b border-[#E7EAF2] px-4 py-3.5">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-semibold text-[#172033]">
-                Project files ({files.length})
-              </h2>
-              {buildId && (
-                <span className="font-mono text-[10px] text-[#8C96AA]">
-                  {buildId}
-                </span>
-              )}
-            </div>
-            <p className="mt-1 text-[11px] text-[#8C96AA]">
-              {files.length
-                ? 'Click any file to inspect, edit, or preview.'
-                : 'Files will appear here as the agent builds.'}
-            </p>
-          </div>
-
-          <div className="max-h-52 overflow-y-auto border-b border-[#E7EAF2] p-2.5">
-            {files.map((file) => {
-              const active = file === selectedFile;
-              return (
-                <button
-                  key={file}
-                  type="button"
-                  onClick={() => handleSelectFile(file)}
-                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                    active
-                      ? 'bg-[#405CF5]/10 font-medium text-[#405CF5]'
-                      : 'text-[#4D5871] hover:bg-[#F8F9FC]'
-                  }`}
-                >
-                  <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[#405CF5]" />
-                  <span className="truncate" title={file}>
-                    {file}
-                  </span>
-                  <Check className="ml-auto h-3 w-3 shrink-0 text-emerald-500" />
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Code Viewer / Editor / HTML Preview */}
-          <div className="flex min-h-0 flex-1 flex-col">
-            {selectedFile ? (
-              <>
-                <div className="flex items-center justify-between border-b border-[#E7EAF2] bg-[#F8F9FC] px-3 py-2">
-                  <span className="truncate font-mono text-[11px] font-medium text-[#172033]">
-                    {selectedFile}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {selectedFile.endsWith('.html') && (
-                      <button
-                        type="button"
-                        onClick={() => setPreviewHtml((v) => !v)}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-medium ${
-                          previewHtml
-                            ? 'bg-[#405CF5] text-white'
-                            : 'border border-[#E7EAF2] bg-white text-[#4D5871]'
-                        }`}
-                      >
-                        <Eye className="h-3 w-3" />
-                        <span>{previewHtml ? 'Code' : 'Preview'}</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(fileContent);
-                        setCopiedFile(true);
-                        setTimeout(() => setCopiedFile(false), 1500);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-[#E7EAF2] bg-white px-2 py-1 text-[10px] font-medium text-[#4D5871]"
-                    >
-                      {copiedFile ? (
-                        <Check className="h-3 w-3 text-emerald-600" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                    </button>
-                    {!previewHtml && (
-                      <button
-                        type="button"
-                        disabled={savingFile}
-                        onClick={() => {
-                          if (editingFile) {
-                            handleSaveFile();
-                          } else {
-                            setFileDraft(fileContent);
-                            setEditingFile(true);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1 rounded-md border border-[#E7EAF2] bg-white px-2 py-1 text-[10px] font-semibold text-[#405CF5]"
-                      >
-                        <Save className="h-3 w-3" />
-                        <span>{editingFile ? 'Save' : 'Edit'}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="min-h-0 flex-1 overflow-auto bg-[#172033]">
-                  {loadingFile ? (
-                    <div className="flex h-full items-center justify-center text-xs text-slate-300">
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      Loading file...
-                    </div>
-                  ) : previewHtml ? (
-                    <iframe
-                      title={`Preview ${selectedFile}`}
-                      sandbox="allow-scripts"
-                      srcDoc={fileContent}
-                      className="h-full w-full bg-white"
-                    />
-                  ) : editingFile ? (
-                    <textarea
-                      value={fileDraft}
-                      onChange={(e) => setFileDraft(e.target.value)}
-                      className="h-full w-full resize-none bg-[#172033] p-3 font-mono text-[11px] leading-relaxed text-slate-100 focus:outline-none"
-                    />
-                  ) : (
-                    <pre className="p-3 font-mono text-[11px] leading-relaxed text-slate-100 whitespace-pre-wrap break-words">
-                      {fileContent}
-                    </pre>
-                  )}
-                </div>
-              </>
-            ) : (
-              <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-[#8C96AA]">
-                Select a generated file above to inspect its contents.
-              </div>
-            )}
-          </div>
-        </aside>
+          </aside>
+        )}
       </div>
     </div>
   );

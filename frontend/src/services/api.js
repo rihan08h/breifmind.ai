@@ -179,6 +179,17 @@ export async function fetchAgentBuilds(linkedProjectId = null) {
   return res.data;
 }
 
+export async function initAgentBuildWorkspaceRemote({
+  linkedProjectId = null,
+  title = null,
+} = {}) {
+  const res = await apiClient.post('/api/agent/builds/init', {
+    linked_project_id: linkedProjectId || null,
+    title: title || null,
+  });
+  return res.data;
+}
+
 export async function fetchAgentBuildById(buildId) {
   const res = await apiClient.get(`/api/agent/builds/${encodeURIComponent(buildId)}`);
   return res.data;
@@ -365,4 +376,46 @@ export function getPipelineDeliveryZipUrl(jobId) {
 export async function fetchPipelineJobRemote(jobId) {
   const res = await apiClient.get(`/api/jobs/${encodeURIComponent(jobId)}`);
   return res.data;
+}
+
+export async function fetchBuildProcessStatusRemote(buildId) {
+  const res = await apiClient.get(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/process`
+  );
+  return res.data;
+}
+
+export async function startBuildProcessRemote(buildId) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/process/start`,
+    {},
+    { timeout: 180000 }
+  );
+  return res.data;
+}
+
+export async function stopBuildProcessRemote(buildId) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/process/stop`
+  );
+  return res.data;
+}
+
+export async function restartBuildProcessRemote(buildId) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/process/restart`,
+    {},
+    { timeout: 180000 }
+  );
+  return res.data;
+}
+
+export function getBuildPreviewUrl(buildId) {
+  return `${getBackendBaseUrl()}/api/agent/builds/${encodeURIComponent(buildId)}/preview/`;
+}
+
+export function getBuildTerminalWsUrl(buildId) {
+  const httpBase = getBackendBaseUrl();
+  const wsBase = httpBase.replace(/^http/, 'ws');
+  return `${wsBase}/api/agent/builds/${encodeURIComponent(buildId)}/terminal`;
 }
