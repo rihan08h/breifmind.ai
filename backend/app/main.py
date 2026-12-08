@@ -9,7 +9,16 @@ from typing import Any, List, Optional
 from urllib.parse import quote
 import uuid
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+)
 import jwt
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
@@ -126,7 +135,13 @@ from .schemas import (
     UpdateRequirementRequest,
     UpdateSectionRequest,
 )
-from .security import create_preview_token, decode_preview_token
+from .security import (
+    create_preview_token,
+    create_terminal_token,
+    decode_preview_token,
+    decode_token,
+    validate_security_configuration,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +186,7 @@ def get_db():
 
 @app.on_event('startup')
 def recover_interrupted_builds():
+    validate_security_configuration()
     init_db()
     db = get_connection()
     try:
@@ -210,7 +226,7 @@ def _authorize_agent_build_access(
     record = get_agent_build(db, build_id)
     if not record:
         raise HTTPException(status_code=404, detail='Code builder session not found')
-    if not agent_build_access_allowed(db, record, user.id):
+    if user.role != 'admin' and not agent_build_access_allowed(db, record, user.id):
         raise HTTPException(status_code=403, detail='You do not have access to this build.')
 
 
@@ -234,7 +250,7 @@ def _authorize_preview_access(
         record = get_agent_build(db, build_id)
         if not record:
             raise HTTPException(status_code=404, detail='Code builder session not found')
-        if not agent_build_access_allowed(db, record, user.id):
+        if user.role != 'admin' and not agent_build_access_allowed(db, record, user.id):
             raise HTTPException(status_code=403, detail='You do not have access to this build.')
         return
     if os.getenv('AUTH_REQUIRED', 'false').strip().lower() not in ('1', 'true', 'yes'):
@@ -264,7 +280,7 @@ def _authorize_linked_project_access(
     project_id: str,
     user: Optional[UserProfile],
 ) -> None:
-    if user is None:
+    if user is None or user.role == 'admin':
         return
     membership = db.execute(
         'SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?',
@@ -272,6 +288,54 @@ def _authorize_linked_project_access(
     ).fetchone()
     if membership is None:
         raise HTTPException(status_code=403, detail='You do not have access to this project.')
+
+
+def _authorize_project_access(
+    project_id: str,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+    db: sqlite3.Connection = Depends(get_db),
+) -> None:
+    user = _normalize_user(user)
+    if user is not None:
+        _authorize_linked_project_access(db, project_id, user)
+
+
+def _authorize_task_access(
+    task: dict[str, Any],
+    user: Optional[UserProfile],
+    db: sqlite3.Connection,
+) -> None:
+    if user is None or user.role == 'admin':
+        return
+    if task.get('created_by') == user.email:
+        return
+    project_id = task.get('project_id')
+    if project_id:
+        membership = db.execute(
+            'SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?',
+            (project_id, user.id),
+        ).fetchone()
+        if membership:
+            return
+    build_id = task.get('build_id')
+    build = get_agent_build(db, build_id) if build_id else None
+    if build and agent_build_access_allowed(db, build, user.id):
+        return
+    raise HTTPException(status_code=404, detail='Agent task not found')
+
+
+def _authorize_pipeline_job_access(
+    job_id: str,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+    db: sqlite3.Connection = Depends(get_db),
+) -> None:
+    user = _normalize_user(user)
+    if user is None:
+        return
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail='Pipeline job not found')
+    _authorize_linked_project_access(db, job.project_id, user)
 
 
 def _persist_agent_build(
@@ -365,7 +429,7 @@ async def api_system_model_probe(payload: ModelProbeRequest):
     return await run_model_probe(payload.model)
 
 
-@app.get('/api/projects/{project_id}/suggested-actions')
+@app.get('/api/projects/{project_id}/suggested-actions', dependencies=[Depends(_authorize_project_access)])
 def api_project_suggested_actions(
     project_id: str,
     db: sqlite3.Connection = Depends(get_db),
@@ -376,7 +440,7 @@ def api_project_suggested_actions(
     return {'project_id': project_id, 'actions': suggest_project_actions(project)}
 
 
-@app.get('/api/projects/{project_id}/intelligence')
+@app.get('/api/projects/{project_id}/intelligence', dependencies=[Depends(_authorize_project_access)])
 def api_project_intelligence(
     project_id: str,
     db: sqlite3.Connection = Depends(get_db),
@@ -387,7 +451,10 @@ def api_project_intelligence(
     return analyze_project_intelligence(project, db=db)
 
 
-@app.post('/api/projects/{project_id}/requirements/{req_id}/review')
+@app.post(
+    '/api/projects/{project_id}/requirements/{req_id}/review',
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_review_requirement(
     project_id: str,
     req_id: str,
@@ -442,7 +509,10 @@ def api_agent_search(
     q: str = Query(..., min_length=1),
     project_id: Optional[str] = None,
     db: sqlite3.Connection = Depends(get_db),
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
 ):
+    if project_id:
+        _authorize_linked_project_access(db, project_id, _normalize_user(user))
     return {
         'query': q,
         'project_id': project_id,
@@ -459,6 +529,8 @@ def api_list_agent_builds(
     user = _normalize_user(user)
     builds = list_agent_builds(db, linked_project_id=linked_project_id)
     if user is None:
+        return builds
+    if user.role == 'admin':
         return builds
     return [
         build for build in builds
@@ -479,14 +551,14 @@ def api_init_agent_build(
         existing = [
             record
             for record in list_agent_builds(db, linked_project_id=linked_id)
-            if user is None or agent_build_access_allowed(db, record, user.id)
+            if user is None or user.role == 'admin' or agent_build_access_allowed(db, record, user.id)
         ]
         if existing:
             rec = existing[0]
-            rec.files = AgentWorkspace(rec.id).list_files()
+            rec.files = AgentWorkspace(rec.id, persist=True).list_files()
             return rec
     build_id = new_project_id()
-    ws = AgentWorkspace(build_id, linked_project_id=linked_id)
+    ws = AgentWorkspace(build_id, linked_project_id=linked_id, persist=True)
     linked_proj = get_project(db, linked_id) if linked_id else None
     title = (payload.title or '').strip() or (
         f'{linked_proj.title} — Workspace' if linked_proj else f'Workspace {build_id[-6:]}'
@@ -517,7 +589,7 @@ def api_get_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_db))
         raise HTTPException(status_code=404, detail='Code builder session not found')
     folders: list[str] = []
     try:
-        ws = AgentWorkspace(build_id)
+        ws = AgentWorkspace(build_id, persist=True)
         record.files = ws.list_files()
         folders = ws.list_folders()
     except CodeAgentError:
@@ -533,11 +605,11 @@ def api_get_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_db))
 )
 def api_delete_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_db)):
     supervisor.stop(build_id)
-    deleted_record = delete_agent_build(db, build_id)
     try:
         deleted_files = delete_project_workspace(build_id)
     except CodeAgentError as exc:
         _raise_code_agent_http_error(exc)
+    deleted_record = delete_agent_build(db, build_id)
     if not deleted_record and not deleted_files:
         raise HTTPException(status_code=404, detail='Code builder session not found')
     return {'deleted': True, 'id': build_id}
@@ -549,7 +621,7 @@ def api_delete_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_d
 )
 def api_read_generated_file(build_id: str, file_path: str):
     try:
-        result = AgentWorkspace(build_id).read_file(file_path)
+        result = AgentWorkspace(build_id, persist=True).read_file(file_path)
     except CodeAgentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if 'error' in result:
@@ -568,7 +640,7 @@ def api_write_generated_file(
     db: sqlite3.Connection = Depends(get_db),
 ):
     try:
-        workspace = AgentWorkspace(build_id)
+        workspace = AgentWorkspace(build_id, persist=True)
         result = workspace.write_file(file_path, payload.content)
     except CodeAgentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -603,7 +675,7 @@ def api_create_generated_folder(
     db: sqlite3.Connection = Depends(get_db),
 ):
     try:
-        workspace = AgentWorkspace(build_id)
+        workspace = AgentWorkspace(build_id, persist=True)
         result = workspace.create_folder(payload.path)
     except CodeAgentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -622,7 +694,7 @@ def api_rename_generated_path(
     db: sqlite3.Connection = Depends(get_db),
 ):
     try:
-        workspace = AgentWorkspace(build_id)
+        workspace = AgentWorkspace(build_id, persist=True)
         result = workspace.rename_path(payload.old_path, payload.new_path)
     except CodeAgentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -647,7 +719,7 @@ def api_delete_generated_file(
     db: sqlite3.Connection = Depends(get_db),
 ):
     try:
-        workspace = AgentWorkspace(build_id)
+        workspace = AgentWorkspace(build_id, persist=True)
         result = workspace.delete_file(file_path)
     except CodeAgentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -671,7 +743,12 @@ async def api_agent_chat(
     user = _normalize_user(user)
     linked_project = None
     existing_build = get_agent_build(db, payload.project_id) if payload.project_id else None
-    if existing_build and user and not agent_build_access_allowed(db, existing_build, user.id):
+    if (
+        existing_build
+        and user
+        and user.role != 'admin'
+        and not agent_build_access_allowed(db, existing_build, user.id)
+    ):
         raise HTTPException(status_code=403, detail='You do not have access to this build.')
     effective_linked_id = payload.linked_project_id or (
         existing_build.linked_project_id if existing_build else None
@@ -723,7 +800,7 @@ def api_download_agent_project(
         record = get_agent_build(db, project_id)
         if not record:
             raise HTTPException(status_code=404, detail='Code builder session not found')
-        if not agent_build_access_allowed(db, record, user.id):
+        if user.role != 'admin' and not agent_build_access_allowed(db, record, user.id):
             raise HTTPException(status_code=403, detail='You do not have access to this build.')
     try:
         archive, filename = create_project_zip(project_id)
@@ -789,6 +866,13 @@ def api_build_process_restart(build_id: str):
     dependencies=[Depends(_authorize_preview_access)],
 )
 async def api_build_preview_proxy(build_id: str, request: Request, subpath: str = ''):
+    preview_status = runtime_isolation_status()
+    if not preview_status['preview_available']:
+        raise HTTPException(
+            status_code=503,
+            detail=preview_status.get('preview_public_block_reason')
+            or 'Preview runtime is unavailable.',
+        )
     target = supervisor.get_preview_target(build_id)
     if target is None:
         raise HTTPException(
@@ -826,6 +910,13 @@ def api_issue_build_preview_access(
     db: sqlite3.Connection = Depends(get_db),
     user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
 ):
+    preview_status = runtime_isolation_status()
+    if not preview_status['preview_available']:
+        raise HTTPException(
+            status_code=503,
+            detail=preview_status.get('preview_public_block_reason')
+            or 'Preview runtime is unavailable.',
+        )
     user = _normalize_user(user)
     if user is None:
         return {'expires_in': 0}
@@ -846,6 +937,52 @@ def api_issue_build_preview_access(
         path=f'/api/agent/builds/{quote(build_id, safe="")}/preview',
     )
     return {'expires_in': ttl_seconds}
+
+
+@app.post(
+    '/api/agent/builds/{build_id}/terminal/access',
+    dependencies=[Depends(_authorize_agent_build_access)],
+)
+def api_issue_terminal_access(
+    build_id: str,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+    authorization: Optional[str] = Header(default=None),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    user = _normalize_user(user)
+    if user is None:
+        return {'ticket': None, 'expires_in': 0}
+    if not authorization or not authorization.lower().startswith('bearer '):
+        raise HTTPException(status_code=401, detail='Authentication required.')
+    try:
+        access_payload = decode_token(
+            authorization.split(' ', 1)[1].strip(),
+            expected_type='access',
+        )
+    except jwt.PyJWTError as exc:
+        raise HTTPException(status_code=401, detail='Invalid or expired access token.') from exc
+    session_id = access_payload.get('sid')
+    if not isinstance(session_id, str):
+        raise HTTPException(status_code=401, detail='Invalid or expired access token.')
+
+    ticket_id = uuid.uuid4().hex
+    ticket, expires_at = create_terminal_token(
+        user_id=user.id,
+        build_id=build_id,
+        session_id=session_id,
+        ticket_id=ticket_id,
+    )
+    created_at = _now_iso()
+    db.execute(
+        """
+        INSERT INTO terminal_tickets
+            (id, user_id, build_id, session_id, expires_at, used_at, created_at)
+        VALUES (?, ?, ?, ?, ?, NULL, ?)
+        """,
+        (ticket_id, user.id, build_id, session_id, expires_at, created_at),
+    )
+    db.commit()
+    return {'ticket': ticket, 'expires_in': 45}
 
 
 @app.websocket('/api/agent/builds/{build_id}/terminal')
@@ -898,16 +1035,37 @@ def api_build_revert(
 def api_list_tasks(
     project_id: Optional[str] = None,
     db: sqlite3.Connection = Depends(get_db),
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
 ):
-    return {'tasks': list_agent_tasks(db, project_id=project_id)}
+    user = _normalize_user(user)
+    tasks = list_agent_tasks(db, project_id=project_id)
+    if user and user.role != 'admin':
+        visible = []
+        for task in tasks:
+            try:
+                _authorize_task_access(task, user, db)
+            except HTTPException:
+                continue
+            visible.append(task)
+        tasks = visible
+    return {'tasks': tasks}
 
 
 @app.post('/api/tasks')
 def api_create_task(
     payload: CreateAgentTaskRequest,
-    user: Optional[UserProfile] = Depends(get_optional_user),
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
     db: sqlite3.Connection = Depends(get_db),
 ):
+    user = _normalize_user(user)
+    if payload.project_id:
+        _authorize_linked_project_access(db, payload.project_id, user)
+    if payload.build_id:
+        build = get_agent_build(db, payload.build_id)
+        if not build:
+            raise HTTPException(status_code=404, detail='Code builder session not found')
+        if user and not agent_build_access_allowed(db, build, user.id):
+            raise HTTPException(status_code=404, detail='Code builder session not found')
     task = create_agent_task(
         db,
         project_id=payload.project_id,
@@ -965,22 +1123,29 @@ def api_create_task(
 
 
 @app.get('/api/tasks/{task_id}')
-def api_get_task(task_id: str, db: sqlite3.Connection = Depends(get_db)):
+def api_get_task(
+    task_id: str,
+    db: sqlite3.Connection = Depends(get_db),
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
     task = get_agent_task(db, task_id)
     if not task:
         raise HTTPException(status_code=404, detail='Agent task not found')
+    _authorize_task_access(task, _normalize_user(user), db)
     return task
 
 
 @app.post('/api/tasks/{task_id}/approve')
 def api_approve_task(
     task_id: str,
-    user: Optional[UserProfile] = Depends(get_optional_user),
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
     db: sqlite3.Connection = Depends(get_db),
 ):
     task = get_agent_task(db, task_id)
     if not task:
         raise HTTPException(status_code=404, detail='Agent task not found')
+    user = _normalize_user(user)
+    _authorize_task_access(task, user, db)
     reviewer = user.email if user else 'workspace-reviewer'
     return update_agent_task_status(
         db,
@@ -991,7 +1156,15 @@ def api_approve_task(
 
 
 @app.post('/api/tasks/{task_id}/cancel')
-def api_cancel_task(task_id: str, db: sqlite3.Connection = Depends(get_db)):
+def api_cancel_task(
+    task_id: str,
+    db: sqlite3.Connection = Depends(get_db),
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    task = get_agent_task(db, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail='Agent task not found')
+    _authorize_task_access(task, _normalize_user(user), db)
     updated = update_agent_task_status(
         db,
         task_id,
@@ -1003,7 +1176,10 @@ def api_cancel_task(task_id: str, db: sqlite3.Connection = Depends(get_db)):
     return updated
 
 
-@app.get('/api/projects/{project_id}/artifacts')
+@app.get(
+    '/api/projects/{project_id}/artifacts',
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_list_project_artifacts(
     project_id: str,
     db: sqlite3.Connection = Depends(get_db),
@@ -1015,8 +1191,12 @@ def api_list_project_artifacts(
 
 
 @app.get('/api/projects', response_model=List[ProjectSummary])
-def api_list_projects(db: sqlite3.Connection = Depends(get_db)):
-    return list_projects(db)
+def api_list_projects(
+    db: sqlite3.Connection = Depends(get_db),
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    user = _normalize_user(user)
+    return list_projects(db, user_id=user.id if user and user.role != 'admin' else None)
 
 
 class CreateEmptyProjectRequest(BaseModel):
@@ -1064,7 +1244,7 @@ def api_create_empty_project(
         db.commit()
     # Initialize an empty workspace folder strictly linked to this project
     build_id = f'build-{uuid.uuid4().hex[:12]}'
-    AgentWorkspace(build_id, linked_project_id=project_id)
+    AgentWorkspace(build_id, linked_project_id=project_id, persist=True)
     save_agent_build(
         db,
         AgentBuildRecord(
@@ -1083,7 +1263,11 @@ def api_create_empty_project(
     return saved
 
 
-@app.post('/api/projects/{project_id}/discover', response_model=ProjectRecord)
+@app.post(
+    '/api/projects/{project_id}/discover',
+    response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_discover_in_project(
     project_id: str,
     payload: DiscoverInProjectRequest,
@@ -1118,7 +1302,12 @@ def api_discover_in_project(
 
 
 @app.post('/api/projects/analyze', response_model=ProjectRecord)
-def api_analyze_prompt(payload: AnalyzePromptRequest, db: sqlite3.Connection = Depends(get_db)):
+def api_analyze_prompt(
+    payload: AnalyzePromptRequest,
+    db: sqlite3.Connection = Depends(get_db),
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    user = _normalize_user(user)
     try:
         extracted = extract_initial_requirements(
             prompt=payload.prompt,
@@ -1147,10 +1336,21 @@ def api_analyze_prompt(payload: AnalyzePromptRequest, db: sqlite3.Connection = D
         updated_at=now,
     )
     project.clarity_score = compute_clarity_score(project)
-    return save_project(db, project)
+    saved = save_project(db, project)
+    if user:
+        db.execute(
+            'INSERT INTO project_members (project_id, user_id, role, added_at) VALUES (?, ?, ?, ?)',
+            (project.id, user.id, 'owner', now),
+        )
+        db.commit()
+    return saved
 
 
-@app.get('/api/projects/{project_id}', response_model=ProjectRecord)
+@app.get(
+    '/api/projects/{project_id}',
+    response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_get_project(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     project = get_project(db, project_id)
     if not project:
@@ -1158,15 +1358,23 @@ def api_get_project(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     return project
 
 
-@app.delete('/api/projects/{project_id}')
+@app.delete('/api/projects/{project_id}', dependencies=[Depends(_authorize_project_access)])
 def api_delete_project(project_id: str, db: sqlite3.Connection = Depends(get_db)):
+    builds = list_agent_builds(db, linked_project_id=project_id)
+    for build in builds:
+        supervisor.stop(build.id)
+        delete_project_workspace(build.id)
     deleted = delete_project(db, project_id)
     if not deleted:
         raise HTTPException(status_code=404, detail='Project brief not found')
     return {'deleted': True, 'id': project_id}
 
 
-@app.get('/api/projects/{project_id}/agent/messages', response_model=List[ProjectAgentMessage])
+@app.get(
+    '/api/projects/{project_id}/agent/messages',
+    response_model=List[ProjectAgentMessage],
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_get_project_agent_messages(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     project = get_project(db, project_id)
     if not project:
@@ -1174,7 +1382,11 @@ def api_get_project_agent_messages(project_id: str, db: sqlite3.Connection = Dep
     return get_project_agent_messages(db, project_id)
 
 
-@app.post('/api/projects/{project_id}/agent', response_model=ProjectAgentResponse)
+@app.post(
+    '/api/projects/{project_id}/agent',
+    response_model=ProjectAgentResponse,
+    dependencies=[Depends(_authorize_project_access)],
+)
 async def api_run_project_agent(
     project_id: str,
     payload: ProjectAgentRequest,
@@ -1235,7 +1447,7 @@ async def api_run_project_agent(
     )
 
 
-@app.post('/api/projects/{project_id}/build')
+@app.post('/api/projects/{project_id}/build', dependencies=[Depends(_authorize_project_access)])
 async def api_build_from_brief(
     project_id: str,
     payload: BuildFromBriefRequest,
@@ -1301,7 +1513,7 @@ class AutonomousBuildRequest(BaseModel):
 
 def _ensure_runnable_package_json(build_id: str) -> None:
     """If a static HTML/JS app has package.json without a 'dev' script, add a zero-dependency Node server script."""
-    ws = AgentWorkspace(build_id)
+    ws = AgentWorkspace(build_id, persist=True)
     pkg_path = ws.root / 'package.json'
     if not pkg_path.is_file():
         return
@@ -1323,7 +1535,10 @@ def _ensure_runnable_package_json(build_id: str) -> None:
         pass
 
 
-@app.post('/api/projects/{project_id}/approve-summary')
+@app.post(
+    '/api/projects/{project_id}/approve-summary',
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_approve_requirement_summary(
     project_id: str,
     payload: ApproveSummaryRequest,
@@ -1459,9 +1674,20 @@ async def _run_autonomous_build_task(
         )
 
         resolved_build_id = result['build_id']
+        generated_files = result.get('files') or []
+        if not generated_files:
+            raise RuntimeError('Code generation completed without producing workspace files.')
+        workspace = AgentWorkspace(resolved_build_id, persist=True)
+        workspace.sync_to_database(replace=True)
+        workspace_files = set(workspace.list_files())
+        missing_files = [path for path in generated_files if path not in workspace_files]
+        if missing_files:
+            raise RuntimeError(
+                f'Workspace synchronization failed for generated file(s): {", ".join(missing_files[:5])}'
+            )
         _ensure_runnable_package_json(resolved_build_id)
         try:
-            ws = AgentWorkspace(resolved_build_id)
+            ws = AgentWorkspace(resolved_build_id, persist=True)
             ws.write_file('docs/ENGINEERING_BRIEF.md', render_brief_markdown(project))
             ws.write_file('docs/IMPLEMENTATION_PLAN.md', plan_md)
         except Exception:
@@ -1495,29 +1721,35 @@ async def _run_autonomous_build_task(
             )
             try:
                 runtime_status = await asyncio.to_thread(supervisor.restart, resolved_build_id)
-                if runtime_status.get('running'):
-                    steps.append({
-                        'stage': 'preview',
-                        'status': 'done',
-                        'detail': f"Live preview running on port {runtime_status.get('port')}.",
-                    })
-                else:
-                    steps.append({
-                        'stage': 'preview',
-                        'status': 'warning',
-                        'detail': 'Preview server exited; inspect Output or Terminal logs.',
-                    })
-            except Exception as exc:
+                if not (
+                    runtime_status.get('running')
+                    and runtime_status.get('workspace_synced')
+                    and runtime_status.get('preview_healthy')
+                    and 200 <= (runtime_status.get('preview_health_status') or 0) < 400
+                ):
+                    raise RuntimeError('The preview did not pass HTTP health verification.')
                 steps.append({
                     'stage': 'preview',
-                    'status': 'warning',
-                    'detail': f'Preview unavailable: {exc}',
+                    'status': 'done',
+                    'detail': f"Live preview returned HTTP {runtime_status['preview_health_status']}.",
                 })
+            except Exception as exc:
+                raise RuntimeError(f'Application preview verification failed: {exc}') from exc
 
         task_result = {
             'project': project.model_dump(),
             'build': {'id': build_record.id, 'files': build_record.files},
+            'workspace_sync': {
+                'complete': True,
+                'file_count': len(generated_files),
+            },
             'runtime': runtime_status,
+            'application_ready': bool(
+                runtime_status
+                and runtime_status.get('running')
+                and runtime_status.get('workspace_synced')
+                and runtime_status.get('preview_healthy')
+            ),
             'artifact': artifact,
             'steps': steps,
         }
@@ -1543,7 +1775,11 @@ async def _run_autonomous_build_task(
         db.close()
 
 
-@app.post('/api/projects/{project_id}/autonomous-build', status_code=202)
+@app.post(
+    '/api/projects/{project_id}/autonomous-build',
+    status_code=202,
+    dependencies=[Depends(_authorize_project_access)],
+)
 async def api_autonomous_build(
     project_id: str,
     payload: AutonomousBuildRequest,
@@ -1659,7 +1895,11 @@ async def api_autonomous_build(
     }
 
 
-@app.post('/api/projects/{project_id}/answer', response_model=ProjectRecord)
+@app.post(
+    '/api/projects/{project_id}/answer',
+    response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_answer_question(
     project_id: str,
     payload: AnswerQuestionRequest,
@@ -1739,7 +1979,11 @@ def api_answer_question(
     return save_project(db, project)
 
 
-@app.post('/api/projects/{project_id}/requirements', response_model=ProjectRecord)
+@app.post(
+    '/api/projects/{project_id}/requirements',
+    response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_add_requirement(
     project_id: str,
     payload: CreateRequirementRequest,
@@ -1762,7 +2006,11 @@ def api_add_requirement(
     return updated
 
 
-@app.patch('/api/projects/{project_id}/requirements/{req_id}', response_model=ProjectRecord)
+@app.patch(
+    '/api/projects/{project_id}/requirements/{req_id}',
+    response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_update_requirement(
     project_id: str,
     req_id: str,
@@ -1791,6 +2039,7 @@ def api_update_requirement(
 @app.post(
     '/api/projects/{project_id}/conflicts/{conflict_id}/resolve',
     response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
 )
 def api_resolve_conflict(
     project_id: str,
@@ -1814,7 +2063,11 @@ def api_resolve_conflict(
     return updated
 
 
-@app.post('/api/projects/{project_id}/compile', response_model=ProjectRecord)
+@app.post(
+    '/api/projects/{project_id}/compile',
+    response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_compile_brief(
     project_id: str,
     payload: CompileBriefRequest,
@@ -1850,7 +2103,10 @@ def api_compile_brief(
     return saved
 
 
-@app.get('/api/projects/{project_id}/brief/versions')
+@app.get(
+    '/api/projects/{project_id}/brief/versions',
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_list_brief_versions(
     project_id: str,
     db: sqlite3.Connection = Depends(get_db),
@@ -1861,7 +2117,10 @@ def api_list_brief_versions(
     return {'project_id': project_id, 'versions': list_brief_versions(db, project_id)}
 
 
-@app.post('/api/projects/{project_id}/brief/versions')
+@app.post(
+    '/api/projects/{project_id}/brief/versions',
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_create_brief_version(
     project_id: str,
     payload: CreateBriefVersionRequest,
@@ -1880,7 +2139,11 @@ def api_create_brief_version(
     return {'version': version, 'versions': list_brief_versions(db, project_id)}
 
 
-@app.post('/api/projects/{project_id}/brief/versions/{version_id}/restore', response_model=ProjectRecord)
+@app.post(
+    '/api/projects/{project_id}/brief/versions/{version_id}/restore',
+    response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_restore_brief_version(
     project_id: str,
     version_id: str,
@@ -1892,7 +2155,10 @@ def api_restore_brief_version(
     return restored
 
 
-@app.post('/api/projects/{project_id}/pipeline/start')
+@app.post(
+    '/api/projects/{project_id}/pipeline/start',
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_start_pipeline(
     project_id: str,
     payload: StartPipelineRequest,
@@ -1918,7 +2184,10 @@ def api_start_pipeline(
     return {'job_id': job.job_id, 'build_id': job.build_id, 'status': job.status}
 
 
-@app.get('/api/jobs/{job_id}')
+@app.get(
+    '/api/jobs/{job_id}',
+    dependencies=[Depends(_authorize_pipeline_job_access)],
+)
 def api_get_job(job_id: str):
     job = get_job(job_id)
     if not job:
@@ -1926,7 +2195,10 @@ def api_get_job(job_id: str):
     return job.to_dict()
 
 
-@app.get('/api/jobs/{job_id}/stream')
+@app.get(
+    '/api/jobs/{job_id}/stream',
+    dependencies=[Depends(_authorize_pipeline_job_access)],
+)
 async def api_stream_job(job_id: str):
     job = get_job(job_id)
     if not job:
@@ -1934,7 +2206,10 @@ async def api_stream_job(job_id: str):
     return EventSourceResponse(stream_job_events(job))
 
 
-@app.get('/api/jobs/{job_id}/delivery.zip')
+@app.get(
+    '/api/jobs/{job_id}/delivery.zip',
+    dependencies=[Depends(_authorize_pipeline_job_access)],
+)
 def api_download_job_delivery(job_id: str):
     job = get_job(job_id)
     if not job:
@@ -1947,7 +2222,11 @@ def api_download_job_delivery(job_id: str):
     )
 
 
-@app.put('/api/projects/{project_id}/sections/{section_key}', response_model=ProjectRecord)
+@app.put(
+    '/api/projects/{project_id}/sections/{section_key}',
+    response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_update_section(
     project_id: str,
     section_key: str,
@@ -1970,7 +2249,11 @@ def api_update_section(
     return updated
 
 
-@app.patch('/api/projects/{project_id}', response_model=ProjectRecord)
+@app.patch(
+    '/api/projects/{project_id}',
+    response_model=ProjectRecord,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_update_project_meta(
     project_id: str,
     payload: UpdateProjectMetaRequest,
@@ -1989,7 +2272,10 @@ def api_update_project_meta(
     return save_project(db, project)
 
 
-@app.get('/api/projects/{project_id}/export/markdown')
+@app.get(
+    '/api/projects/{project_id}/export/markdown',
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_export_markdown(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     project = get_project(db, project_id)
     if not project:
@@ -2008,7 +2294,11 @@ def api_export_markdown(project_id: str, db: sqlite3.Connection = Depends(get_db
     )
 
 
-@app.get('/api/projects/{project_id}/export/html', response_class=HTMLResponse)
+@app.get(
+    '/api/projects/{project_id}/export/html',
+    response_class=HTMLResponse,
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_export_html(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     project = get_project(db, project_id)
     if not project:
@@ -2021,7 +2311,10 @@ def api_export_html(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     return HTMLResponse(content=render_brief_html(project))
 
 
-@app.get('/api/projects/{project_id}/export/pdf')
+@app.get(
+    '/api/projects/{project_id}/export/pdf',
+    dependencies=[Depends(_authorize_project_access)],
+)
 def api_export_pdf(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     project = get_project(db, project_id)
     if not project:

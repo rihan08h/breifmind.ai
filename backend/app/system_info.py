@@ -247,8 +247,8 @@ def get_capabilities() -> dict[str, Any]:
             for index, (key, title) in enumerate(BRIEF_SECTIONS, start=1)
         ],
         'ai': {
-            'provider': 'Google Gemini',
-            'configured': ai.get('gemini_configured', False),
+            'provider': 'Google Gemini and NVIDIA NIM',
+            'configured': ai.get('gemini_configured', False) or ai.get('nvidia_configured', False),
             'primary_model': get_primary_model(),
             'active_model': ai.get('primary_model'),
             'candidate_models': candidate_models(),
