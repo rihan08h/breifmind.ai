@@ -144,10 +144,13 @@ export async function runProjectAgentRemote(projectId, message, history = []) {
   return res.data;
 }
 
-export async function buildFromBriefRemote(projectId, { message = null, buildId = null } = {}) {
+export async function buildFromBriefRemote(
+  projectId,
+  { message = null, buildId = null, mode = 'verified' } = {}
+) {
   const res = await apiClient.post(
     `/api/projects/${projectId}/build`,
-    { message: message || null, build_id: buildId || null },
+    { message: message || null, build_id: buildId || null, mode },
     { timeout: 180000 }
   );
   return res.data;
@@ -215,6 +218,29 @@ export async function writeGeneratedFileRemote(buildId, filePath, content) {
   return res.data;
 }
 
+export async function createGeneratedFolderRemote(buildId, folderPath) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/folders`,
+    { path: folderPath }
+  );
+  return res.data;
+}
+
+export async function renameGeneratedPathRemote(buildId, oldPath, newPath) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/rename`,
+    { old_path: oldPath, new_path: newPath }
+  );
+  return res.data;
+}
+
+export async function deleteGeneratedFileRemote(buildId, filePath) {
+  const res = await apiClient.delete(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/files/${encodeFilePath(filePath)}`
+  );
+  return res.data;
+}
+
 export function getAgentProjectZipUrl(projectId) {
   return `${getBackendBaseUrl()}/api/agent/projects/${encodeURIComponent(projectId)}/download`;
 }
@@ -226,6 +252,20 @@ export async function fetchProjects() {
 
 export async function fetchProjectById(projectId) {
   const res = await apiClient.get(`/api/projects/${projectId}`);
+  return res.data;
+}
+
+export async function createEmptyProjectRemote(name) {
+  const res = await apiClient.post('/api/projects/empty', { name });
+  return res.data;
+}
+
+export async function discoverProjectPromptRemote(projectId, prompt) {
+  const res = await apiClient.post(
+    `/api/projects/${encodeURIComponent(projectId)}/discover`,
+    { prompt },
+    { timeout: 120000 }
+  );
   return res.data;
 }
 
@@ -417,5 +457,88 @@ export function getBuildPreviewUrl(buildId) {
 export function getBuildTerminalWsUrl(buildId) {
   const httpBase = getBackendBaseUrl();
   const wsBase = httpBase.replace(/^http/, 'ws');
-  return `${wsBase}/api/agent/builds/${encodeURIComponent(buildId)}/terminal`;
+  const token = localStorage.getItem('briefmind_access_token');
+  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${wsBase}/api/agent/builds/${encodeURIComponent(buildId)}/terminal${qs}`;
+}
+
+export async function fetchBuildChangesRemote(buildId) {
+  const res = await apiClient.get(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/changes`
+  );
+  return res.data;
+}
+
+export async function createBuildSnapshotRemote(buildId, label = 'checkpoint') {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/snapshot`,
+    null,
+    { params: { label } }
+  );
+  return res.data;
+}
+
+export async function revertBuildFileRemote(buildId, path) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/revert`,
+    { path }
+  );
+  return res.data;
+}
+
+export async function fetchAgentTasksRemote(projectId = null) {
+  const res = await apiClient.get('/api/tasks', {
+    params: projectId ? { project_id: projectId } : {},
+  });
+  return res.data;
+}
+
+export async function fetchAgentTaskRemote(taskId) {
+  const res = await apiClient.get(`/api/tasks/${encodeURIComponent(taskId)}`);
+  return res.data;
+}
+
+export async function createAgentTaskRemote(payload) {
+  const res = await apiClient.post('/api/tasks', payload);
+  return res.data;
+}
+
+export async function approveAgentTaskRemote(taskId) {
+  const res = await apiClient.post(`/api/tasks/${encodeURIComponent(taskId)}/approve`);
+  return res.data;
+}
+
+export async function cancelAgentTaskRemote(taskId) {
+  const res = await apiClient.post(`/api/tasks/${encodeURIComponent(taskId)}/cancel`);
+  return res.data;
+}
+
+export async function approveRequirementSummaryRemote(projectId, note = '') {
+  const res = await apiClient.post(
+    `/api/projects/${encodeURIComponent(projectId)}/approve-summary`,
+    { confirmed_by_user: true, note }
+  );
+  return res.data;
+}
+
+export async function autonomousBuildRemote(
+  projectId,
+  { buildId = null, message = null, startPreview = true } = {}
+) {
+  const res = await apiClient.post(
+    `/api/projects/${encodeURIComponent(projectId)}/autonomous-build`,
+    {
+      build_id: buildId || null,
+      message: message || null,
+      start_preview: startPreview,
+    }
+  );
+  return res.data;
+}
+
+export async function fetchProjectArtifactsRemote(projectId) {
+  const res = await apiClient.get(
+    `/api/projects/${encodeURIComponent(projectId)}/artifacts`
+  );
+  return res.data;
 }

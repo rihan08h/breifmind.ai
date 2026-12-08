@@ -1,0 +1,376 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Cpu,
+  Download,
+  Maximize2,
+  Minimize2,
+  Plus,
+  RefreshCw,
+  ScrollText,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useAppStore } from '../store/useAppStore';
+import { useWorkbenchStore } from '../store/useWorkbenchStore';
+import BuildTerminal from '../components/BuildTerminal';
+import { getAgentProjectZipUrl, probeMcpServersRemote } from '../services/api';
+
+const TABS = [
+  { id: 'problems', label: 'PROBLEMS', icon: AlertTriangle },
+  { id: 'output', label: 'OUTPUT', icon: ScrollText },
+  { id: 'terminal', label: 'TERMINAL', icon: Terminal },
+  { id: 'mcp', label: 'MCP ACTIVITY', icon: Cpu },
+];
+
+export default function BottomPanel() {
+  const activeProjectId = useAppStore((s) => s.activeProjectId);
+  const intelligenceByProject = useAppStore((s) => s.intelligenceByProject);
+  const capabilities = useAppStore((s) => s.capabilities);
+  const loadCapabilities = useAppStore((s) => s.loadCapabilities);
+
+  const wb = useWorkbenchStore();
+  const [maximized, setMaximized] = useState(false);
+  const [probingMcp, setProbingMcp] = useState(false);
+  const [terminals, setTerminals] = useState([]);
+  const [activeTermId, setActiveTermId] = useState(null);
+  const [nextTermNum, setNextTermNum] = useState(2);
+
+  useEffect(() => {
+    const buildId = wb.activeBuildId;
+    if (!buildId) return;
+
+    const existing = terminals.find((term) => term.buildId === buildId);
+    const id = existing?.id || `${buildId}:1`;
+    setTerminals((current) =>
+      current.some((term) => term.buildId === buildId)
+        ? current
+        : [...current, { id, name: 'bash 1', buildId }]
+    );
+    setActiveTermId(id);
+  }, [wb.activeBuildId]);
+
+  const handleAddTerminal = () => {
+    if (!wb.activeBuildId) return;
+    const id = nextTermNum;
+    setNextTermNum((n) => n + 1);
+    const terminal = {
+      id: `${wb.activeBuildId}:${id}`,
+      name: `bash ${id}`,
+      buildId: wb.activeBuildId,
+    };
+    setTerminals((prev) => [...prev, terminal]);
+    setActiveTermId(terminal.id);
+    wb.setActiveBottomTab('terminal');
+  };
+
+  const handleCloseTerminal = (id) => {
+    const closing = terminals.find((term) => term.id === id);
+    if (!closing) return;
+    const remaining = terminals.filter((term) => term.id !== id);
+    const sameBuild = remaining.filter((term) => term.buildId === closing.buildId);
+
+    if (sameBuild.length === 0) {
+      const fresh = {
+        id: `${closing.buildId}:${nextTermNum}`,
+        name: `bash ${nextTermNum}`,
+        buildId: closing.buildId,
+      };
+      setNextTermNum((n) => n + 1);
+      setTerminals([...remaining, fresh]);
+      setActiveTermId(fresh.id);
+      return;
+    }
+
+    setTerminals(remaining);
+    if (activeTermId === id) {
+      setActiveTermId(sameBuild[sameBuild.length - 1].id);
+    }
+  };
+
+  const intel = activeProjectId ? intelligenceByProject[activeProjectId] : null;
+  const blockers = intel?.validation_gate?.blocking_reasons || [];
+  const cycles = intel?.graph?.cycles || [];
+  const problemCount = blockers.length + cycles.length;
+  const mcpServers = capabilities?.mcp_servers || [];
+  const currentTerminals = terminals.filter(
+    (term) => term.buildId === wb.activeBuildId
+  );
+  const visibleActiveTermId = currentTerminals.some(
+    (term) => term.id === activeTermId
+  )
+    ? activeTermId
+    : currentTerminals[0]?.id;
+
+  const handleProbeMcp = async () => {
+    setProbingMcp(true);
+    try {
+      await probeMcpServersRemote(true);
+      await loadCapabilities();
+    } finally {
+      setProbingMcp(false);
+    }
+  };
+
+  return (
+    <section
+      style={{ height: maximized ? '55%' : `${wb.terminalHeight}px` }}
+      className="flex shrink-0 flex-col border-t border-[var(--bm-border)] bg-[var(--bm-terminal)] text-[12px]"
+    >
+      {/* Panel Header */}
+      <div className="flex h-[34px] shrink-0 items-center justify-between border-b border-[var(--bm-border)] bg-[var(--bm-panel)] px-3">
+        <div className="flex h-full items-center gap-4">
+          {TABS.filter((t) => t.id !== 'mcp' || wb.developerMode).map(({ id, label }) => {
+            const active = wb.activeBottomTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => wb.setActiveBottomTab(id)}
+                className={`flex h-full items-center gap-1.5 border-b text-[11px] font-medium tracking-wide ${
+                  active
+                    ? 'border-[var(--bm-text-bright)] text-[var(--bm-text-bright)]'
+                    : 'border-transparent text-[var(--bm-text-muted)] hover:text-[var(--bm-text-bright)]'
+                }`}
+              >
+                {label}
+                {id === 'problems' && problemCount > 0 && (
+                  <span className="rounded-full bg-[var(--bm-hover)] px-1.5 font-mono text-[10px] text-amber-400">
+                    {problemCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1">
+          {wb.activeBottomTab === 'terminal' && wb.activeBuildId && (
+            <button
+              type="button"
+              onClick={handleAddTerminal}
+              title="New Terminal"
+              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">New Terminal</span>
+            </button>
+          )}
+          {wb.activeBottomTab === 'output' && wb.activeBuildId && (
+            <a
+              href={getAgentProjectZipUrl(wb.activeBuildId)}
+              className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+            >
+              <Download className="h-3 w-3" />
+              ZIP
+            </a>
+          )}
+          {wb.activeBottomTab === 'mcp' && (
+            <button
+              type="button"
+              disabled={probingMcp}
+              onClick={handleProbeMcp}
+              className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+            >
+              <RefreshCw className={`h-3 w-3 ${probingMcp ? 'animate-spin' : ''}`} />
+              Probe MCP
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setMaximized((v) => !v)}
+            title={maximized ? 'Restore height' : 'Maximize panel'}
+            className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+          >
+            {maximized ? (
+              <Minimize2 className="h-3.5 w-3.5" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => wb.toggleTerminal()}
+            title="Hide panel"
+            className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Multiple Terminals stay mounted so switching terminals or tabs never kills running servers */}
+      <div
+        className={`min-h-0 flex-1 ${
+          wb.activeBottomTab === 'terminal' ? 'flex' : 'hidden'
+        }`}
+      >
+        <>
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+            {terminals.map((term) => {
+              const isActive =
+                term.buildId === wb.activeBuildId &&
+                term.id === visibleActiveTermId;
+              return (
+                <div
+                  key={`${term.id}-${wb.terminalSessionNonce}`}
+                  className={
+                    isActive ? 'flex min-h-0 flex-1 flex-col' : 'hidden'
+                  }
+                >
+                  <BuildTerminal
+                    buildId={term.buildId}
+                    fullHeight
+                    isActive={isActive}
+                  />
+                </div>
+              );
+            })}
+            {!wb.activeBuildId && (
+              <div className="flex flex-1 items-center justify-center p-4 text-[12px] text-[var(--bm-text-muted)]">
+                Select or create a project to initialize a scoped workspace terminal.
+              </div>
+            )}
+          </div>
+          {wb.activeBuildId && currentTerminals.length > 0 && (
+            <aside className="flex w-32 shrink-0 flex-col border-l border-[var(--bm-border)] bg-[var(--bm-sidebar)] py-1 text-[11.5px]">
+              {currentTerminals.map((term) => {
+                const active = term.id === visibleActiveTermId;
+                return (
+                  <div
+                    key={term.id}
+                    onClick={() => setActiveTermId(term.id)}
+                    className={`group flex cursor-pointer items-center justify-between px-2 py-1 ${
+                      active
+                        ? 'bg-[var(--bm-accent-subtle)] text-[var(--bm-text-bright)]'
+                        : 'text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      <Terminal className="h-3 w-3 shrink-0" />
+                      <span className="truncate">{term.name}</span>
+                    </span>
+                    <button
+                      type="button"
+                      title="Kill terminal"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCloseTerminal(term.id);
+                      }}
+                      className="hidden rounded p-0.5 text-[var(--bm-text-muted)] hover:text-rose-400 group-hover:inline-flex"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </aside>
+          )}
+        </>
+      </div>
+
+      {/* Output & Pipeline Logs */}
+      {wb.activeBottomTab === 'output' && (
+        <div className="min-h-0 flex-1 overflow-y-auto p-3 font-mono text-[11.5px] text-[var(--bm-text-secondary)] space-y-1">
+          {wb.pipelineEvents.length === 0 && !(wb.runtimeStatus?.logs?.length > 0) ? (
+            <div className="text-[var(--bm-text-muted)]">
+              No pipeline or runtime output recorded yet.
+            </div>
+          ) : (
+            <>
+              {wb.pipelineEvents.map((ev, i) => (
+                <div key={`ev-${i}`} className="flex gap-2">
+                  <span className="text-[var(--bm-accent)]">[{ev.type || 'event'}]</span>
+                  <span className="text-[var(--bm-text)]">
+                    {ev.message || JSON.stringify(ev)}
+                  </span>
+                </div>
+              ))}
+              {(wb.runtimeStatus?.logs || []).map((line, i) => (
+                <div key={`log-${i}`} className="whitespace-pre-wrap text-[var(--bm-text)]">
+                  {line}
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Problems */}
+      {wb.activeBottomTab === 'problems' && (
+        <div className="min-h-0 flex-1 overflow-y-auto p-2.5 space-y-1.5">
+          {problemCount === 0 ? (
+            <div className="px-1 text-[11.5px] text-[var(--bm-text-muted)]">
+              No readiness blockers or requirement graph cycles detected.
+            </div>
+          ) : (
+            <>
+              {blockers.map((reason, idx) => (
+                <div
+                  key={`b-${idx}`}
+                  className="flex items-start gap-2 rounded border border-amber-500/20 bg-amber-500/5 px-2.5 py-1.5 text-[11.5px] text-amber-300"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{reason}</span>
+                </div>
+              ))}
+              {cycles.map((cycle, idx) => (
+                <div
+                  key={`c-${idx}`}
+                  className="flex items-start gap-2 rounded border border-rose-500/20 bg-rose-500/5 px-2.5 py-1.5 text-[11.5px] text-rose-300"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>Requirement dependency cycle: {cycle.join(' → ')}</span>
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* MCP Activity */}
+      {wb.activeBottomTab === 'mcp' && (
+        <div className="min-h-0 flex-1 overflow-y-auto p-2.5 space-y-2">
+          {mcpServers.length === 0 ? (
+            <div className="text-[11.5px] text-[var(--bm-text-muted)]">
+              No MCP server probes recorded yet. Click Probe MCP to inspect live tool manifests.
+            </div>
+          ) : (
+            mcpServers.map((srv) => (
+              <div
+                key={srv.name}
+                className="rounded border border-[var(--bm-border)] bg-[var(--bm-panel)] px-3 py-2"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[11.5px] font-semibold text-[var(--bm-text)]">
+                    {srv.name}
+                  </span>
+                  <span
+                    className={`font-mono text-[10px] uppercase ${
+                      srv.status === 'connected' ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  >
+                    {srv.status}
+                  </span>
+                </div>
+                {srv.tools?.length > 0 && (
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {srv.tools.map((tool) => (
+                      <span
+                        key={tool}
+                        className="rounded bg-[var(--bm-editor)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--bm-text-secondary)]"
+                      >
+                        {tool}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

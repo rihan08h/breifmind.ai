@@ -3,12 +3,18 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { getBuildTerminalWsUrl } from '../services/api';
+import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
-export default function BuildTerminal({ buildId, fullHeight = false }) {
+export default function BuildTerminal({ buildId, fullHeight = false, isActive = true }) {
   const containerRef = useRef(null);
   const termRef = useRef(null);
+  const wsRef = useRef(null);
   const [status, setStatus] = useState('connecting');
   const [sessionKey, setSessionKey] = useState(0);
+  const pendingTerminalCommand = useWorkbenchStore((s) => s.pendingTerminalCommand);
+  const clearPendingTerminalCommand = useWorkbenchStore(
+    (s) => s.clearPendingTerminalCommand
+  );
 
   useEffect(() => {
     if (!buildId || !containerRef.current) return undefined;
@@ -20,11 +26,11 @@ export default function BuildTerminal({ buildId, fullHeight = false }) {
       fontSize: 13,
       fontFamily: 'Consolas, "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace',
       theme: {
-        background: '#0B1120',
-        foreground: '#E2E8F0',
-        cursor: '#38BDF8',
+        background: '#181818',
+        foreground: '#CCCCCC',
+        cursor: '#E8EAED',
         green: '#4ADE80',
-        cyan: '#38BDF8',
+        cyan: '#4F8FF7',
         red: '#F87171',
       },
     });
@@ -49,6 +55,7 @@ export default function BuildTerminal({ buildId, fullHeight = false }) {
     resizeObserver.observe(containerRef.current);
 
     const ws = new WebSocket(getBuildTerminalWsUrl(buildId));
+    wsRef.current = ws;
     ws.onopen = () => {
       setStatus('connected');
       safeFit();
@@ -80,21 +87,32 @@ export default function BuildTerminal({ buildId, fullHeight = false }) {
       resizeObserver.disconnect();
       dataDisposable.dispose();
       ws.close();
+      wsRef.current = null;
       term.dispose();
       termRef.current = null;
     };
   }, [buildId, sessionKey]);
 
+  useEffect(() => {
+    if (!isActive || !pendingTerminalCommand?.command) return;
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(`${pendingTerminalCommand.command}\r`);
+      clearPendingTerminalCommand();
+      termRef.current?.focus();
+    }
+  }, [isActive, pendingTerminalCommand, status, clearPendingTerminalCommand]);
+
   return (
     <div
       onClick={() => termRef.current?.focus()}
-      className={`flex flex-col bg-[#0B1120] ${
-        fullHeight ? 'min-h-0 flex-1' : 'h-60 border-t border-[#1E293B]'
+      className={`flex flex-col bg-[#181818] ${
+        fullHeight ? 'min-h-0 flex-1' : 'h-60 border-t border-[var(--bm-border)]'
       }`}
     >
-      <div className="flex items-center justify-between border-b border-[#1E293B] px-3 py-1.5 text-[11px] text-slate-300">
-        <span className="truncate font-mono font-semibold">
-          Terminal · {buildId}
+      <div className="flex h-6 shrink-0 items-center justify-between border-b border-[var(--bm-border)] px-3 text-[10.5px] text-[var(--bm-text-muted)]">
+        <span className="truncate font-mono">
+          shell · {buildId}
         </span>
         <div className="flex items-center gap-2">
           {status !== 'connected' && (

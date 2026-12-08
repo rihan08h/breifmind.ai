@@ -4,8 +4,10 @@ import {
   analyzePromptRemote,
   answerQuestionRemote,
   compileBriefRemote,
+  createEmptyProjectRemote,
   createRequirementRemote,
   deleteProjectRemote,
+  discoverProjectPromptRemote,
   fetchAgentStatus,
   fetchCurrentUserRemote,
   fetchProjectAgentMessages,
@@ -273,6 +275,26 @@ export const useAppStore = create(
             isLoadingProjects: false,
           });
           throw error;
+        }
+      },
+
+      createEmptyProject: async (name) => {
+        try {
+          const project = await createEmptyProjectRemote(name);
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
+        }
+      },
+
+      discoverInProject: async (projectId, prompt) => {
+        try {
+          const project = await discoverProjectPromptRemote(projectId, prompt);
+          get().upsertProject(project);
+          return project;
+        } catch (error) {
+          throwBackendError(error, set);
         }
       },
 
