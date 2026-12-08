@@ -15,6 +15,50 @@ from app.schemas import ConflictItem, ProjectRecord, RequirementNode, SmartQuest
 
 
 class IntelligenceAndAuditTests(unittest.TestCase):
+    def test_explicit_temporary_database_path_bypasses_configured_postgres(self):
+        with TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / 'isolated.db')
+            with patch.dict(
+                os.environ,
+                {
+                    'BRIEFMIND_DB_PATH': db_path,
+                    'DATABASE_URL': 'postgresql://test:unused@invalid.example/test',
+                },
+                clear=False,
+            ):
+                self.assertEqual(database.get_active_db_backend(), 'sqlite')
+                db = database.get_connection()
+                try:
+                    database.init_db()
+                    self.assertIsNotNone(
+                        db.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name='projects'"
+                        ).fetchone()
+                    )
+                finally:
+                    db.close()
+
+    def test_explicit_database_path_patch_takes_precedence_over_suite_override(self):
+        with TemporaryDirectory() as tmp:
+            explicit_path = Path(tmp) / 'fixture.sqlite'
+            suite_path = Path(tmp) / 'suite.sqlite'
+            with (
+                patch.dict(
+                    os.environ,
+                    {'BRIEFMIND_DB_PATH': str(suite_path)},
+                    clear=False,
+                ),
+                patch.object(database, 'DB_PATH', explicit_path),
+            ):
+                self.assertEqual(database.get_db_path(), str(explicit_path))
+                self.assertEqual(database.get_active_db_backend(), 'sqlite')
+                db = database.get_connection()
+                try:
+                    self.assertTrue(explicit_path.is_file())
+                    self.assertFalse(suite_path.exists())
+                finally:
+                    db.close()
+
     def _sample_project(self, *, cyclic: bool = False) -> ProjectRecord:
         reqs = [
             RequirementNode(

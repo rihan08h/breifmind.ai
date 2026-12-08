@@ -5,7 +5,8 @@ import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 from app import coding_agent, database
 from app.intelligence import (
@@ -14,19 +15,23 @@ from app.intelligence import (
     verify_requirement_evidence,
 )
 from app.repository import (
+    agent_build_access_allowed,
     add_requirement_to_project,
+    get_agent_build,
     get_project,
     save_project,
     update_requirement_in_project,
 )
 from app.sandbox_runtime import (
+    E2B_WORKSPACE_PATH,
     SandboxProcessSupervisor,
     _terminal_dev_server,
+    _upload_workspace_to_e2b,
     runtime_isolation_status,
     run_terminal_websocket,
     supervisor,
 )
-from app.schemas import ProjectRecord, RequirementNode
+from app.schemas import AgentBuildRecord, ProjectRecord, RequirementNode
 from app.tasks_and_artifacts import (
     capture_workspace_snapshot,
     compute_workspace_changes,
@@ -301,13 +306,314 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
     def test_runtime_isolation_refuses_host_shell_without_docker_or_explicit_opt_in(self):
         with (
             patch('app.sandbox_runtime._docker_daemon_ready', return_value=False),
-            patch.dict(os.environ, {'ALLOW_UNSAFE_LOCAL_DEV_RUNTIME': 'false'}, clear=False),
+            patch.dict(
+                os.environ,
+                {
+                    'ALLOW_UNSAFE_LOCAL_DEV_RUNTIME': 'false',
+                    'E2B_API_KEY': '',
+                },
+                clear=False,
+            ),
         ):
             iso = runtime_isolation_status()
             self.assertEqual(iso['mode'], 'disabled')
             self.assertFalse(iso['terminal_available'])
             with self.assertRaises(RuntimeError):
                 supervisor.start('build-unsafe-check')
+
+    def test_runtime_isolation_prefers_configured_e2b_for_terminal(self):
+        with (
+            patch('app.sandbox_runtime._docker_daemon_ready', return_value=False),
+            patch.dict(
+                os.environ,
+                {
+                    'E2B_API_KEY': 'test-key',
+                    'ALLOW_UNSAFE_LOCAL_DEV_RUNTIME': 'false',
+                },
+                clear=False,
+            ),
+        ):
+            iso = runtime_isolation_status()
+            self.assertEqual(iso['mode'], 'e2b_sandbox')
+            self.assertTrue(iso['isolated'])
+            self.assertTrue(iso['terminal_available'])
+            self.assertTrue(iso['preview_available'])
+
+    def test_terminal_uses_e2b_when_configured(self):
+        class FakeWebSocket:
+            query_params = {}
+            headers = {}
+
+            async def accept(self):
+                pass
+
+            async def send_text(self, message):
+                pass
+
+        with (
+            patch.dict(os.environ, {'AUTH_REQUIRED': 'false'}, clear=False),
+            patch('app.sandbox_runtime.AgentWorkspace', return_value=Mock(root=Path('.'))),
+            patch(
+                'app.sandbox_runtime.runtime_isolation_status',
+                return_value={
+                    'e2b_configured': True,
+                    'terminal_available': True,
+                },
+            ),
+            patch(
+                'app.sandbox_runtime._run_e2b_terminal',
+                new_callable=AsyncMock,
+            ) as e2b_terminal,
+        ):
+            asyncio.run(run_terminal_websocket(FakeWebSocket(), 'build-e2b-terminal-test'))
+
+        e2b_terminal.assert_awaited_once()
+
+    def test_e2b_workspace_upload_excludes_secrets_and_dependency_folders(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'src').mkdir()
+            (root / 'src' / 'app.py').write_text('print("hello")', encoding='utf-8')
+            (root / '.env').write_text('SECRET=value', encoding='utf-8')
+            (root / '.env.example').write_text('SECRET=', encoding='utf-8')
+            (root / 'node_modules').mkdir()
+            (root / 'node_modules' / 'package.json').write_text('{}', encoding='utf-8')
+            sandbox = Mock()
+
+            _upload_workspace_to_e2b(sandbox, root)
+
+            sandbox.commands.run.assert_called_once_with(
+                f'mkdir -p {E2B_WORKSPACE_PATH}'
+            )
+            uploaded = sandbox.files.write_files.call_args.args[0]
+            self.assertEqual(
+                uploaded,
+                [{
+                    'path': f'{E2B_WORKSPACE_PATH}/src/app.py',
+                    'data': b'print("hello")',
+                }],
+            )
+
+    def test_e2b_preview_runs_in_remote_sandbox_and_uses_remote_target(self):
+        sandbox = Mock()
+        sandbox.get_host.return_value = '8000-example.e2b.app'
+        create_sandbox = Mock(return_value=sandbox)
+
+        class FakeSandbox:
+            create = create_sandbox
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'index.html').write_text('<html></html>', encoding='utf-8')
+            process_supervisor = SandboxProcessSupervisor()
+            with (
+                patch.dict('sys.modules', {'e2b': SimpleNamespace(Sandbox=FakeSandbox)}),
+                patch(
+                    'app.sandbox_runtime.runtime_isolation_status',
+                    return_value={
+                        'preview_available': True,
+                        'e2b_configured': True,
+                    },
+                ),
+                patch('app.sandbox_runtime.AgentWorkspace', return_value=Mock(root=root)),
+            ):
+                status = process_supervisor.start('build-e2b-preview-test')
+                self.assertEqual(status['mode'], 'e2b_static-http')
+                self.assertTrue(status['running'])
+                create_sandbox.assert_called_once_with(
+                    timeout=3600,
+                    metadata={'build_id': 'build-e2b-preview-test', 'purpose': 'preview'},
+                    network={
+                        'allow_public_traffic': False,
+                        'expose_localhost_ports': False,
+                    },
+                )
+                self.assertEqual(
+                    process_supervisor.get_preview_target('build-e2b-preview-test'),
+                    'https://8000-example.e2b.app',
+                )
+                sandbox.commands.run.assert_any_call(
+                    f'mkdir -p {E2B_WORKSPACE_PATH}'
+                )
+                sandbox.commands.run.assert_any_call(
+                    'python3 -m http.server 8000 --bind 0.0.0.0',
+                    cwd=E2B_WORKSPACE_PATH,
+                    background=True,
+                )
+                self.assertEqual(
+                    process_supervisor.get_preview_headers('build-e2b-preview-test'),
+                    {'e2b-traffic-access-token': sandbox.traffic_access_token},
+                )
+                self.assertEqual(
+                    sandbox.traffic_access_token,
+                    process_supervisor._procs['build-e2b-preview-test'].remote_token,
+                )
+                process_supervisor.stop('build-e2b-preview-test')
+                sandbox.kill.assert_called_once_with()
+
+    def test_build_owner_persists_without_being_exposed_in_api_payload(self):
+        with TemporaryDirectory() as tmp:
+            with patch.dict(
+                os.environ,
+                {'BRIEFMIND_DB_PATH': str(Path(tmp) / 'build-owner.db')},
+                clear=False,
+            ):
+                database.init_db()
+                with database.db_session() as db:
+                    record = AgentBuildRecord(
+                        id='build-owned',
+                        title='Owned build',
+                        created_by='user-owner',
+                        created_at='2026-12-08T00:00:00+00:00',
+                        updated_at='2026-12-08T00:00:00+00:00',
+                    )
+                    from app.repository import save_agent_build
+
+                    save_agent_build(db, record)
+                    loaded = get_agent_build(db, 'build-owned')
+                    self.assertEqual(loaded.created_by, 'user-owner')
+                    self.assertNotIn('created_by', loaded.model_dump())
+                    self.assertTrue(agent_build_access_allowed(db, loaded, 'user-owner'))
+                    self.assertFalse(agent_build_access_allowed(db, loaded, 'other-user'))
+
+    def test_preview_access_cookie_is_scoped_to_owner_and_build(self):
+        from fastapi import HTTPException
+        from starlette.requests import Request
+
+        from app.auth_routes import UserProfile
+        from app.main import (
+            _authorize_agent_build_access,
+            _authorize_preview_access,
+            _preview_cookie_name,
+        )
+        from app.security import create_preview_token
+
+        with TemporaryDirectory() as tmp:
+            with patch.dict(
+                os.environ,
+                {
+                    'BRIEFMIND_DB_PATH': str(Path(tmp) / 'preview-access.db'),
+                    'AUTH_REQUIRED': 'true',
+                },
+                clear=False,
+            ):
+                database.init_db()
+                with database.db_session() as db:
+                    now = '2026-12-08T00:00:00+00:00'
+                    db.execute(
+                        'INSERT INTO users (id, email, name, role, password_hash, created_at) '
+                        'VALUES (?, ?, ?, ?, ?, ?)',
+                        ('user-owner', 'owner@example.test', 'Owner', 'pm', 'hash', now),
+                    )
+                    record = AgentBuildRecord(
+                        id='build-preview-owned',
+                        title='Owned preview',
+                        created_by='user-owner',
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    from app.repository import save_agent_build
+
+                    save_agent_build(db, record)
+                    user = UserProfile(
+                        id='user-owner',
+                        email='owner@example.test',
+                        name='Owner',
+                        role='pm',
+                        created_at=now,
+                    )
+                    _authorize_agent_build_access(
+                        'build-preview-owned',
+                        user=user,
+                        db=db,
+                    )
+                    with self.assertRaises(HTTPException) as unauthorized:
+                        _authorize_agent_build_access(
+                            'build-preview-owned',
+                            user=UserProfile(
+                                id='other-user',
+                                email='other@example.test',
+                                name='Other',
+                                role='pm',
+                                created_at=now,
+                            ),
+                            db=db,
+                        )
+                    self.assertEqual(unauthorized.exception.status_code, 403)
+
+                    token = create_preview_token(
+                        user_id='user-owner',
+                        build_id='build-preview-owned',
+                    )
+                    cookie = f'{_preview_cookie_name("build-preview-owned")}={token}'
+                    request = Request({
+                        'type': 'http',
+                        'method': 'GET',
+                        'path': '/api/agent/builds/build-preview-owned/preview/',
+                        'query_string': b'',
+                        'headers': [(b'cookie', cookie.encode('ascii'))],
+                        'server': ('test', 443),
+                        'client': ('127.0.0.1', 12345),
+                        'scheme': 'https',
+                        'http_version': '1.1',
+                    })
+                    _authorize_preview_access(
+                        'build-preview-owned',
+                        request,
+                        user=None,
+                        db=db,
+                    )
+                    with self.assertRaises(HTTPException) as wrong_build:
+                        _authorize_preview_access(
+                            'another-build',
+                            request,
+                            user=None,
+                            db=db,
+                        )
+                    self.assertEqual(wrong_build.exception.status_code, 401)
+
+    def test_preview_proxy_does_not_follow_upstream_redirects(self):
+        from app import main
+        from starlette.requests import Request
+
+        upstream = Mock(
+            status_code=302,
+            headers={'location': 'http://169.254.169.254/latest/meta-data/'},
+            content=b'',
+        )
+        client = Mock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.request = AsyncMock(return_value=upstream)
+        request = Request({
+            'type': 'http',
+            'method': 'GET',
+            'path': '/api/agent/builds/build-owned/preview/',
+            'query_string': b'',
+            'headers': [],
+            'server': ('test', 443),
+            'client': ('127.0.0.1', 12345),
+            'scheme': 'https',
+            'http_version': '1.1',
+        })
+
+        with (
+            patch.object(main.supervisor, 'get_preview_target', return_value='https://preview.e2b.app'),
+            patch.object(
+                main.supervisor,
+                'get_preview_headers',
+                return_value={'e2b-traffic-access-token': 'scoped-test-token'},
+            ),
+            patch('app.main.httpx.AsyncClient', return_value=client) as client_factory,
+        ):
+            response = asyncio.run(main.api_build_preview_proxy('build-owned', request))
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(client_factory.call_args.kwargs['follow_redirects'])
+        self.assertEqual(
+            client.request.call_args.kwargs['headers'],
+            {'e2b-traffic-access-token': 'scoped-test-token'},
+        )
 
     def test_persistent_agent_tasks_artifacts_and_workspace_diffs(self):
         with TemporaryDirectory() as tmp:

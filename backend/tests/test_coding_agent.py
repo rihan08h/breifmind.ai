@@ -215,13 +215,15 @@ class CodingAgentTests(unittest.TestCase):
             questions=[],
         )
 
-        async def fake_structured_agent(**_kwargs):
-            return expected
-
-        with patch.object(ai_interface, 'run_structured_mcp_agent', side_effect=fake_structured_agent) as mocked:
+        with patch.object(
+            ai_interface,
+            'generate_structured_with_fallback',
+            return_value=expected,
+        ) as mocked:
             result = ai_interface.extract_initial_requirements('Build a money transfer app.')
 
         self.assertTrue(mocked.called)
+        self.assertEqual(mocked.call_args.kwargs['max_retries'], 0)
         self.assertEqual(result.title, 'Agentic Extracted App')
         self.assertEqual(result.requirements[0].statement, 'Users can transfer funds.')
 
