@@ -9,7 +9,6 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from .agent_orchestrator import run_structured_mcp_agent
 from .gemini_client import (
     AIServiceError,
     generate_structured_with_fallback,

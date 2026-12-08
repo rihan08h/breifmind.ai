@@ -20,8 +20,6 @@ from .repository import (
     update_section_in_project,
 )
 
-init_db()
-
 DEFAULT_PROJECT_ID = os.getenv('BRIEFMIND_PROJECT_ID', '').strip()
 MCP_MODE = os.getenv('BRIEFMIND_MCP_MODE', 'readonly').strip().lower()
 
@@ -302,4 +300,5 @@ def resource_project_brief(project_id: str) -> str:
 
 
 if __name__ == '__main__':
+    init_db()
     mcp.run(transport='stdio')
