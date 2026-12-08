@@ -4,10 +4,13 @@ from __future__ import annotations
 import os
 import sqlite3
 import uuid
+import hashlib
+import hmac
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from .database import get_connection
@@ -18,6 +21,7 @@ from .security import (
     create_token,
     decode_token,
     hash_password,
+    REFRESH_TOKEN_TTL_DAYS,
     verify_password,
 )
 
@@ -37,16 +41,11 @@ class RegisterRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=160)
     name: str = Field(..., min_length=1, max_length=120)
     password: str = Field(..., min_length=8, max_length=128)
-    role: UserRole = 'pm'
 
 
 class LoginRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=160)
     password: str = Field(..., min_length=1, max_length=128)
-
-
-class RefreshRequest(BaseModel):
-    refresh_token: str = Field(..., min_length=10)
 
 
 class UserProfile(BaseModel):
@@ -59,9 +58,68 @@ class UserProfile(BaseModel):
 
 class AuthTokenResponse(BaseModel):
     access_token: str
-    refresh_token: str
     token_type: str = 'bearer'
     user: UserProfile
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+
+def _issue_session(db: sqlite3.Connection, profile: UserProfile) -> tuple[str, str]:
+    session_id = f'ses-{uuid.uuid4().hex}'
+    refresh_id = uuid.uuid4().hex
+    access_token = create_token(
+        user_id=profile.id,
+        email=profile.email,
+        role=profile.role,
+        token_type='access',
+        session_id=session_id,
+    )
+    refresh_token = create_token(
+        user_id=profile.id,
+        email=profile.email,
+        role=profile.role,
+        token_type='refresh',
+        session_id=session_id,
+        token_id=refresh_id,
+    )
+    now = datetime.now(timezone.utc)
+    expires_at = (now + timedelta(days=REFRESH_TOKEN_TTL_DAYS)).isoformat()
+    db.execute(
+        """
+        INSERT INTO auth_sessions
+            (id, user_id, refresh_token_hash, expires_at, created_at, revoked_at, rotated_at)
+        VALUES (?, ?, ?, ?, ?, NULL, NULL)
+        """,
+        (session_id, profile.id, _token_hash(refresh_token), expires_at, now.isoformat()),
+    )
+    db.commit()
+    return access_token, refresh_token
+
+
+def _set_refresh_cookie(response: Response, refresh_token: str) -> None:
+    production = os.getenv('ENVIRONMENT', '').strip().lower() == 'production'
+    response.set_cookie(
+        key='briefmind_refresh',
+        value=refresh_token,
+        httponly=True,
+        secure=production,
+        samesite='none' if production else 'lax',
+        path='/api/auth',
+        max_age=REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60,
+    )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    production = os.getenv('ENVIRONMENT', '').strip().lower() == 'production'
+    response.delete_cookie(
+        key='briefmind_refresh',
+        path='/api/auth',
+        secure=production,
+        httponly=True,
+        samesite='none' if production else 'lax',
+    )
 
 
 def _rate_check(request: Request) -> None:
@@ -81,9 +139,18 @@ def get_optional_user(
         payload = decode_token(token, expected_type='access')
     except jwt.PyJWTError as exc:
         raise HTTPException(status_code=401, detail='Invalid or expired access token.') from exc
+    session_id = payload.get('sid')
+    if not isinstance(session_id, str):
+        raise HTTPException(status_code=401, detail='Invalid or expired access token.')
     row = db.execute(
-        'SELECT id, email, name, role, created_at FROM users WHERE id = ?',
-        (payload['sub'],),
+        """
+        SELECT u.id, u.email, u.name, u.role, u.created_at
+        FROM users u
+        JOIN auth_sessions s ON s.user_id = u.id
+        WHERE u.id = ? AND s.id = ? AND s.revoked_at IS NULL
+          AND s.expires_at > ?
+        """,
+        (payload['sub'], session_id, datetime.now(timezone.utc).isoformat()),
     ).fetchone()
     if not row:
         raise HTTPException(status_code=401, detail='User account no longer exists.')
@@ -107,10 +174,19 @@ def enforce_auth_if_enabled(
     return user
 
 
+@router.get('/config')
+def auth_configuration():
+    return {
+        'auth_required': os.getenv('AUTH_REQUIRED', 'false').strip().lower()
+        in ('1', 'true', 'yes'),
+    }
+
+
 @router.post('/register', response_model=AuthTokenResponse)
 def register_user(
     payload: RegisterRequest,
     request: Request,
+    response: Response,
     db: sqlite3.Connection = Depends(_get_db),
 ):
     _rate_check(request)
@@ -120,10 +196,11 @@ def register_user(
 
     existing = db.execute('SELECT id FROM users WHERE email = ?', (email,)).fetchone()
     if existing:
-        raise HTTPException(status_code=409, detail='An account with this email already exists.')
+        raise HTTPException(status_code=400, detail='Unable to create an account with those details.')
 
     user_id = f'usr-{uuid.uuid4().hex[:12]}'
     created_at = now_iso()
+    role: UserRole = 'pm'
     try:
         pw_hash = hash_password(payload.password)
     except ValueError as exc:
@@ -131,7 +208,7 @@ def register_user(
 
     db.execute(
         'INSERT INTO users (id, email, name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        (user_id, email, payload.name.strip(), payload.role, pw_hash, created_at),
+        (user_id, email, payload.name.strip(), role, pw_hash, created_at),
     )
     db.commit()
 
@@ -139,12 +216,13 @@ def register_user(
         id=user_id,
         email=email,
         name=payload.name.strip(),
-        role=payload.role,
+        role=role,
         created_at=created_at,
     )
+    access_token, refresh_token = _issue_session(db, profile)
+    _set_refresh_cookie(response, refresh_token)
     return AuthTokenResponse(
-        access_token=create_token(user_id=user_id, email=email, role=payload.role, token_type='access'),
-        refresh_token=create_token(user_id=user_id, email=email, role=payload.role, token_type='refresh'),
+        access_token=access_token,
         user=profile,
     )
 
@@ -153,6 +231,7 @@ def register_user(
 def login_user(
     payload: LoginRequest,
     request: Request,
+    response: Response,
     db: sqlite3.Connection = Depends(_get_db),
 ):
     _rate_check(request)
@@ -171,35 +250,115 @@ def login_user(
         role=row['role'],
         created_at=row['created_at'],
     )
+    access_token, refresh_token = _issue_session(db, profile)
+    _set_refresh_cookie(response, refresh_token)
     return AuthTokenResponse(
-        access_token=create_token(user_id=profile.id, email=profile.email, role=profile.role, token_type='access'),
-        refresh_token=create_token(user_id=profile.id, email=profile.email, role=profile.role, token_type='refresh'),
+        access_token=access_token,
         user=profile,
     )
 
 
 @router.post('/refresh', response_model=AuthTokenResponse)
 def refresh_tokens(
-    payload: RefreshRequest,
+    request: Request,
+    response: Response,
+    refresh_token: Optional[str] = Cookie(default=None, alias='briefmind_refresh'),
     db: sqlite3.Connection = Depends(_get_db),
 ):
+    origin = request.headers.get('origin')
+    allowed_origins = {
+        value.strip()
+        for value in os.getenv(
+            'CORS_ORIGINS',
+            'http://localhost:5173,http://127.0.0.1:5173',
+        ).split(',')
+        if value.strip()
+    }
+    if origin and origin not in allowed_origins:
+        raise HTTPException(status_code=403, detail='Refresh request origin is not allowed.')
+    if not refresh_token:
+        raise HTTPException(status_code=401, detail='Invalid or expired refresh token.')
     try:
-        decoded = decode_token(payload.refresh_token, expected_type='refresh')
+        decoded = decode_token(refresh_token, expected_type='refresh')
     except jwt.PyJWTError as exc:
         raise HTTPException(status_code=401, detail='Invalid or expired refresh token.') from exc
 
+    session_id = decoded.get('sid')
+    if not isinstance(session_id, str) or not isinstance(decoded.get('jti'), str):
+        raise HTTPException(status_code=401, detail='Invalid or expired refresh token.')
     row = db.execute(
-        'SELECT id, email, name, role, created_at FROM users WHERE id = ?',
-        (decoded['sub'],),
+        """
+        SELECT u.id, u.email, u.name, u.role, u.created_at, s.refresh_token_hash
+        FROM users u
+        JOIN auth_sessions s ON s.user_id = u.id
+        WHERE u.id = ? AND s.id = ? AND s.revoked_at IS NULL
+          AND s.expires_at > ?
+        """,
+        (decoded['sub'], session_id, datetime.now(timezone.utc).isoformat()),
     ).fetchone()
     if not row:
-        raise HTTPException(status_code=401, detail='User not found.')
+        raise HTTPException(status_code=401, detail='Invalid or expired refresh token.')
+    if not hmac.compare_digest(row['refresh_token_hash'], _token_hash(refresh_token)):
+        raise HTTPException(status_code=401, detail='Invalid or expired refresh token.')
     profile = UserProfile(**dict(row))
-    return AuthTokenResponse(
-        access_token=create_token(user_id=profile.id, email=profile.email, role=profile.role, token_type='access'),
-        refresh_token=create_token(user_id=profile.id, email=profile.email, role=profile.role, token_type='refresh'),
-        user=profile,
+    new_refresh_id = uuid.uuid4().hex
+    new_refresh = create_token(
+        user_id=profile.id,
+        email=profile.email,
+        role=profile.role,
+        token_type='refresh',
+        session_id=session_id,
+        token_id=new_refresh_id,
     )
+    new_access = create_token(
+        user_id=profile.id,
+        email=profile.email,
+        role=profile.role,
+        token_type='access',
+        session_id=session_id,
+    )
+    updated = db.execute(
+        """
+        UPDATE auth_sessions
+        SET refresh_token_hash = ?, rotated_at = ?
+        WHERE id = ? AND refresh_token_hash = ? AND revoked_at IS NULL
+        """,
+        (
+            _token_hash(new_refresh),
+            datetime.now(timezone.utc).isoformat(),
+            session_id,
+            _token_hash(refresh_token),
+        ),
+    )
+    if updated.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=401, detail='Invalid or expired refresh token.')
+    db.commit()
+    _set_refresh_cookie(response, new_refresh)
+    return AuthTokenResponse(access_token=new_access, user=profile)
+
+
+@router.post('/logout', status_code=204)
+def logout_user(
+    response: Response,
+    user: UserProfile = Depends(get_current_user),
+    authorization: Optional[str] = Header(default=None),
+    db: sqlite3.Connection = Depends(_get_db),
+):
+    if authorization:
+        try:
+            payload = decode_token(authorization.split(' ', 1)[-1].strip(), expected_type='access')
+        except jwt.PyJWTError:
+            payload = {}
+        session_id = payload.get('sid')
+        if isinstance(session_id, str):
+            db.execute(
+                'UPDATE auth_sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL',
+                (datetime.now(timezone.utc).isoformat(), session_id, user.id),
+            )
+            db.commit()
+    _clear_refresh_cookie(response)
+    return response
 
 
 @router.get('/me', response_model=UserProfile)

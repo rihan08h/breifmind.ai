@@ -21,7 +21,20 @@ REFRESH_TOKEN_TTL_DAYS = int(os.getenv('JWT_REFRESH_TTL_DAYS', '7'))
 
 
 def _jwt_secret() -> str:
-    return (os.getenv('JWT_SECRET_KEY') or '').strip() or _EPHEMERAL_FALLBACK_SECRET
+    configured_secret = (os.getenv('JWT_SECRET_KEY') or '').strip()
+    if configured_secret:
+        return configured_secret
+    if os.getenv('AUTH_REQUIRED', 'false').strip().lower() in ('1', 'true', 'yes'):
+        raise RuntimeError('JWT_SECRET_KEY must be configured when authentication is required.')
+    return _EPHEMERAL_FALLBACK_SECRET
+
+
+def validate_security_configuration() -> None:
+    if (
+        os.getenv('AUTH_REQUIRED', 'false').strip().lower() in ('1', 'true', 'yes')
+        and not (os.getenv('JWT_SECRET_KEY') or '').strip()
+    ):
+        raise RuntimeError('JWT_SECRET_KEY must be configured when authentication is required.')
 
 
 def hash_password(plain_password: str) -> str:
@@ -44,6 +57,8 @@ def create_token(
     email: str,
     role: UserRole,
     token_type: Literal['access', 'refresh'] = 'access',
+    session_id: str | None = None,
+    token_id: str | None = None,
 ) -> str:
     now = datetime.now(timezone.utc)
     delta = (
@@ -59,6 +74,10 @@ def create_token(
         'iat': int(now.timestamp()),
         'exp': int((now + delta).timestamp()),
     }
+    if session_id:
+        payload['sid'] = session_id
+    if token_id:
+        payload['jti'] = token_id
     return jwt.encode(payload, _jwt_secret(), algorithm=JWT_ALGORITHM)
 
 
@@ -88,6 +107,39 @@ def decode_preview_token(token: str, build_id: str) -> dict[str, Any]:
     payload = jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALGORITHM])
     if payload.get('type') != 'preview' or payload.get('build_id') != build_id:
         raise jwt.InvalidTokenError('Preview token is not valid for this build.')
+    return payload
+
+
+def create_terminal_token(
+    *,
+    user_id: str,
+    build_id: str,
+    session_id: str,
+    ticket_id: str,
+    ttl_seconds: int = 45,
+) -> tuple[str, str]:
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(seconds=ttl_seconds)
+    token = jwt.encode(
+        {
+            'sub': user_id,
+            'type': 'terminal',
+            'build_id': build_id,
+            'sid': session_id,
+            'jti': ticket_id,
+            'iat': int(now.timestamp()),
+            'exp': int(expires_at.timestamp()),
+        },
+        _jwt_secret(),
+        algorithm=JWT_ALGORITHM,
+    )
+    return token, expires_at.isoformat()
+
+
+def decode_terminal_token(token: str, build_id: str) -> dict[str, Any]:
+    payload = jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALGORITHM])
+    if payload.get('type') != 'terminal' or payload.get('build_id') != build_id:
+        raise jwt.InvalidTokenError('Terminal ticket is not valid for this build.')
     return payload
 
 
