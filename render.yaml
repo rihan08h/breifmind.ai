@@ -17,6 +17,10 @@ services:
           property: connectionString
       - key: GEMINI_API_KEY
         sync: false
+      - key: E2B_API_KEY
+        sync: false
+      - key: AUTH_REQUIRED
+        value: "true"
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: CORS_ORIGINS
