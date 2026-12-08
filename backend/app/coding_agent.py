@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from pathlib import Path, PurePosixPath
 import re
 import sys
@@ -13,13 +14,11 @@ from .agent_orchestrator import (
     BACKEND_ROOT,
     MAX_HISTORY_MESSAGES,
     MAX_MESSAGE_LENGTH,
-    briefmind_mcp_server_spec,
     build_safe_subprocess_env,
     format_history,
     run_langgraph_direct_agent,
-    run_langgraph_mcp_agent,
 )
-from .gemini_client import AIServiceError, create_chat_model, get_primary_model
+from .gemini_client import AIServiceError
 
 # Keep generated projects outside `backend/` so `uvicorn --reload` inside `backend/`
 # never restarts the FastAPI server mid-request when the coding agent writes `.py`/`.js` files.
@@ -29,7 +28,6 @@ load_dotenv(BACKEND_ROOT / '.env', override=False)
 MAX_FILES = 120
 MAX_FILE_BYTES = 200_000
 MAX_PROJECT_BYTES = 2_000_000
-MODEL = get_primary_model()
 
 SYSTEM_INSTRUCTION = """\
 You are BriefMind Code Builder, an agentic software engineer integrated into BriefMind AI.
@@ -61,13 +59,6 @@ class CodeAgentError(RuntimeError):
     """Raised when the coding agent cannot safely complete a request."""
 
 
-def _get_llm():
-    try:
-        return create_chat_model(MODEL, temperature=0.2)
-    except AIServiceError as exc:
-        raise CodeAgentError(str(exc)) from exc
-
-
 def new_project_id() -> str:
     return f'build-{uuid4().hex[:16]}'
 
@@ -90,10 +81,127 @@ def _project_root(project_id: str) -> Path:
 class AgentWorkspace:
     """File tools scoped to one generated project directory."""
 
-    def __init__(self, project_id: str, linked_project_id: str | None = None):
+    def __init__(
+        self,
+        project_id: str,
+        linked_project_id: str | None = None,
+        *,
+        persist: bool = False,
+    ):
         self.project_id = project_id
         self.linked_project_id = linked_project_id
+        self.persist = persist
         self.root = _project_root(project_id)
+        if self.persist:
+            from .database import ensure_db_initialized
+
+            ensure_db_initialized()
+            self._restore_persisted_files()
+
+    def _restore_persisted_files(self) -> None:
+        from .database import db_session
+
+        with db_session() as db:
+            rows = db.execute(
+                'SELECT file_path, content_base64 FROM workspace_files WHERE build_id = ?',
+                (self.project_id,),
+            ).fetchall()
+        if not rows:
+            self.sync_to_database(replace=True)
+            return
+        for row in rows:
+            target = self._target(row['file_path'])
+            try:
+                content = base64.b64decode(row['content_base64'], validate=True)
+            except (ValueError, TypeError) as exc:
+                raise CodeAgentError(
+                    f'Durable workspace file {row["file_path"]} is corrupted.'
+                ) from exc
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+
+    def _store_file(self, path: str, content: bytes) -> None:
+        from .database import db_session
+        from .repository import now_iso
+
+        with db_session() as db:
+            db.execute(
+                """
+                INSERT INTO workspace_files (build_id, file_path, content_base64, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(build_id, file_path) DO UPDATE SET
+                    content_base64 = excluded.content_base64,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    self.project_id,
+                    path,
+                    base64.b64encode(content).decode('ascii'),
+                    now_iso(),
+                ),
+            )
+            db.commit()
+
+    def _remove_persisted_path(self, path: str, *, recursive: bool = False) -> None:
+        from .database import db_session
+
+        with db_session() as db:
+            if recursive:
+                prefix = f'{path.rstrip("/")}/'
+                db.execute(
+                    """
+                    DELETE FROM workspace_files
+                    WHERE build_id = ? AND
+                      (file_path = ? OR substr(file_path, 1, ?) = ?)
+                    """,
+                    (self.project_id, path, len(prefix), prefix),
+                )
+            else:
+                db.execute(
+                    'DELETE FROM workspace_files WHERE build_id = ? AND file_path = ?',
+                    (self.project_id, path),
+                )
+            db.commit()
+
+    def sync_to_database(self, *, replace: bool = False) -> None:
+        if not self.persist:
+            return
+        from .database import db_session
+        from .repository import now_iso
+
+        paths = self._all_file_paths()
+        if len(paths) > MAX_FILES:
+            raise CodeAgentError(f'Project file limit is {MAX_FILES}.')
+        total_bytes = 0
+        file_data = []
+        for path in paths:
+            content = self._target(path).read_bytes()
+            if len(content) > MAX_FILE_BYTES:
+                raise CodeAgentError(f'File size limit is {MAX_FILE_BYTES} bytes: {path}')
+            total_bytes += len(content)
+            if total_bytes > MAX_PROJECT_BYTES:
+                raise CodeAgentError(f'Project size limit is {MAX_PROJECT_BYTES} bytes.')
+            file_data.append((
+                self.project_id,
+                path,
+                base64.b64encode(content).decode('ascii'),
+                now_iso(),
+            ))
+        with db_session() as db:
+            if replace:
+                db.execute('DELETE FROM workspace_files WHERE build_id = ?', (self.project_id,))
+            for entry in file_data:
+                db.execute(
+                    """
+                    INSERT INTO workspace_files (build_id, file_path, content_base64, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(build_id, file_path) DO UPDATE SET
+                        content_base64 = excluded.content_base64,
+                        updated_at = excluded.updated_at
+                    """,
+                    entry,
+                )
+            db.commit()
 
     def _target(self, path: str) -> Path:
         if not path or '\\' in path or ':' in path or len(path) > 240:
@@ -119,7 +227,7 @@ class AgentWorkspace:
             raise CodeAgentError('File path is outside the project workspace.') from exc
         return target
 
-    def list_files(self) -> list[str]:
+    def _all_file_paths(self) -> list[str]:
         files = []
         skip_dirs = {'node_modules', '.git', '__pycache__', '.venv', 'dist', '.next'}
         for path in self.root.rglob('*'):
@@ -127,12 +235,23 @@ class AgentWorkspace:
                 continue
             if path.is_symlink() or not path.is_file():
                 continue
+            lower_name = path.name.lower()
+            if (
+                lower_name == '.env'
+                or lower_name.startswith('.env.')
+                or lower_name in ('.npmrc', '.netrc', 'id_rsa', 'id_ed25519')
+                or lower_name.endswith(('.pem', '.key'))
+            ):
+                continue
             try:
                 path.resolve().relative_to(self.root)
             except ValueError:
                 continue
             files.append(path.relative_to(self.root).as_posix())
-        return sorted(files)[:MAX_FILES]
+        return sorted(files)
+
+    def list_files(self) -> list[str]:
+        return self._all_file_paths()[:MAX_FILES]
 
     def list_folders(self) -> list[str]:
         folders = []
@@ -160,11 +279,16 @@ class AgentWorkspace:
             return {'error': str(exc)}
 
     def write_file(self, path: str, content: str) -> dict[str, Any]:
+        if not isinstance(content, str):
+            return {'error': 'File content must be text.'}
+        return self.write_bytes(path, content.encode('utf-8'))
+
+    def write_bytes(self, path: str, content: bytes) -> dict[str, Any]:
         try:
             target = self._target(path)
-            if not isinstance(content, str):
-                return {'error': 'File content must be text.'}
-            content_bytes = content.encode('utf-8')
+            if not isinstance(content, bytes):
+                return {'error': 'File content must be bytes.'}
+            content_bytes = content
             existing_files = self.list_files()
             is_new_file = not target.exists()
             if is_new_file and len(existing_files) >= MAX_FILES:
@@ -180,8 +304,19 @@ class AgentWorkspace:
             if existing_total + len(content_bytes) > MAX_PROJECT_BYTES:
                 return {'error': f'Project size limit is {MAX_PROJECT_BYTES} bytes.'}
 
+            previous_content = target.read_bytes() if target.is_file() else None
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content_bytes)
+            if self.persist:
+                self._store_file(path, content_bytes)
+            try:
+                target.write_bytes(content_bytes)
+            except OSError:
+                if self.persist:
+                    if previous_content is None:
+                        self._remove_persisted_path(path)
+                    else:
+                        self._store_file(path, previous_content)
+                raise
             return {'written': path, 'bytes': len(content_bytes)}
         except (CodeAgentError, OSError, UnicodeError) as exc:
             return {'error': str(exc)}
@@ -191,10 +326,14 @@ class AgentWorkspace:
             target = self._target(path)
             if target.is_dir():
                 shutil.rmtree(target)
+                if self.persist:
+                    self.sync_to_database(replace=True)
                 return {'deleted': path}
             if not target.is_file():
                 return {'error': 'File does not exist.'}
             target.unlink()
+            if self.persist:
+                self.sync_to_database(replace=True)
             return {'deleted': path}
         except (CodeAgentError, OSError) as exc:
             return {'error': str(exc)}
@@ -218,6 +357,8 @@ class AgentWorkspace:
                 return {'error': 'Destination path already exists.'}
             dst.parent.mkdir(parents=True, exist_ok=True)
             src.rename(dst)
+            if self.persist:
+                self.sync_to_database(replace=True)
             return {'old_path': old_path, 'new_path': new_path}
         except (CodeAgentError, OSError) as exc:
             return {'error': str(exc)}
@@ -248,7 +389,6 @@ def _format_history(history: list[dict[str, str]]) -> list[tuple[str, str]]:
 
 
 async def _invoke_agent(
-    _llm: Any,
     workspace: AgentWorkspace,
     message: str,
     history: list[dict[str, str]],
@@ -296,10 +436,9 @@ async def answer_with_agent_async(
     workspace = AgentWorkspace(
         project_id or new_project_id(),
         linked_project_id=linked_project_id,
+        persist=True,
     )
-    llm = _get_llm()
     raw_result = await _invoke_agent(
-        llm,
         workspace,
         clean_message,
         _format_history_input(history),
@@ -307,7 +446,7 @@ async def answer_with_agent_async(
     if isinstance(raw_result, str):
         answer = raw_result
         tool_trace: list[dict[str, Any]] = []
-        model_used = MODEL
+        model_used = 'unknown'
     else:
         answer = raw_result['answer']
         tool_trace = raw_result.get('tool_trace', [])
@@ -349,6 +488,7 @@ def answer_with_agent(
 
 def delete_project_workspace(project_id: str) -> bool:
     import shutil
+    from .database import db_session, ensure_db_initialized
 
     if not _PROJECT_ID_RE.fullmatch(project_id):
         raise CodeAgentError('Invalid generated project ID.')
@@ -358,17 +498,24 @@ def delete_project_workspace(project_id: str) -> bool:
         target.relative_to(root)
     except ValueError as exc:
         raise CodeAgentError('Project path is outside the generated-project area.') from exc
-    if not target.exists():
-        return False
-    shutil.rmtree(target)
-    return True
+    ensure_db_initialized()
+    existed_on_disk = target.exists()
+    if existed_on_disk:
+        shutil.rmtree(target)
+    with db_session() as db:
+        removed = db.execute(
+            'DELETE FROM workspace_files WHERE build_id = ?',
+            (project_id,),
+        ).rowcount
+        db.commit()
+    return existed_on_disk or removed > 0
 
 
 def create_project_zip(project_id: str) -> tuple[bytes, str]:
     from io import BytesIO
     from zipfile import ZIP_DEFLATED, ZipFile
 
-    workspace = AgentWorkspace(project_id)
+    workspace = AgentWorkspace(project_id, persist=True)
     files = workspace.list_files()
     if not files:
         raise CodeAgentError('This project has no generated files to download yet.')

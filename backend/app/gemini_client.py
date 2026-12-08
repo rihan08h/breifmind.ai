@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from importlib.util import find_spec
 from pathlib import Path
@@ -217,101 +218,30 @@ def generate_structured_with_fallback(
     max_output_tokens: int = 8192,
     max_retries: int = 2,
 ) -> BaseModel:
-    """Invoke Gemini structured output with automatic retry and model fallback."""
-    api_key = require_gemini_api_key()
+    """Compatibility wrapper using the centralized, provider-aware LLM router."""
+    repo_root = str(BACKEND_ROOT.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from LLM import ProviderError, get_router
+    except ImportError as exc:
+        raise AIServiceError('The centralized LLM router is unavailable.', status_code=503) from exc
 
     try:
-        from google import genai
-        from google.genai import types
-    except ImportError as exc:
-        raise AIServiceError(
-            'The Gemini SDK is missing. Install backend requirements to enable AI discovery.',
-            status_code=503,
-        ) from exc
-
-    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=25_000))
-    models = candidate_models(auto_discover=True)
-    if models:
-        models = [
-            models[0],
-            *sorted(models[1:], key=_model_priority)[
-                : MAX_STRUCTURED_MODEL_CANDIDATES - 1
-            ],
-        ]
-    last_error: Exception | None = None
-
-    for model_name in models:
-        for attempt in range(max_retries + 1):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type='application/json',
-                        response_schema=response_model,
-                        temperature=temperature,
-                        max_output_tokens=max_output_tokens,
-                    ),
-                )
-                parsed = getattr(response, 'parsed', None)
-                if isinstance(parsed, response_model):
-                    record_working_model(model_name)
-                    return parsed
-                if parsed is not None:
-                    record_working_model(model_name)
-                    return response_model.model_validate(parsed)
-                text = getattr(response, 'text', None)
-                if not text:
-                    raise ValueError('Gemini returned an empty response.')
-                record_working_model(model_name)
-                return response_model.model_validate_json(text)
-            except AIServiceError:
-                raise
-            except Exception as exc:
-                last_error = exc
-                err_str = str(exc)
-                if is_rate_limit_error(err_str):
-                    if attempt < max_retries:
-                        time.sleep(min(4, 2 ** attempt))
-                        continue
-                    break
-                if is_transient_unavailable_error(err_str):
-                    if attempt < 1:
-                        time.sleep(1.5)
-                        continue
-                    break
-                if is_model_unavailable_error(err_str):
-                    break
-                break
-
-    detail = str(last_error)[:300] if last_error else 'Unknown Gemini failure'
-    status = 429 if is_rate_limit_error(detail) else 503 if is_transient_unavailable_error(detail) else 502
-    raise AIServiceError(f'Gemini AI request failed across fallback models: {detail}', status_code=status)
-
-
-def create_chat_model(
-    model_name: str | None = None,
-    *,
-    temperature: float = 0.2,
-    timeout: int = 90,
-) -> Any:
-    """Create a LangChain ChatGoogleGenerativeAI instance for LangGraph agents."""
-    api_key = require_gemini_api_key()
-    try:
-        from langchain_google_genai import ChatGoogleGenerativeAI
-    except ImportError as exc:
-        raise AIServiceError(
-            'The agent SDK is missing. Install backend requirements to enable Agentic AI.',
-            status_code=503,
-        ) from exc
-
-    return ChatGoogleGenerativeAI(
-        model=(model_name or _ACTIVE_MODEL or get_primary_model()),
-        temperature=temperature,
-        google_api_key=api_key,
-        max_retries=0,
-        timeout=timeout,
-    )
+        response = get_router().generate_structured(
+            task='discovery',
+            complexity='medium',
+            prompt=prompt,
+            response_model=response_model,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            max_retries=max_retries,
+        )
+    except ProviderError as exc:
+        raise AIServiceError(str(exc), status_code=exc.status_code) from exc
+    if response.parsed is None:
+        raise AIServiceError('The LLM router returned no validated structured response.')
+    return response.parsed
 
 
 def _module_available(name: str) -> bool:
@@ -322,17 +252,32 @@ def _module_available(name: str) -> bool:
 
 
 def get_ai_runtime_status() -> dict[str, Any]:
-    """Return fast local readiness metadata for Gemini, LangGraph, and MCP."""
+    """Return fast local readiness metadata for the configured AI providers and agent SDKs."""
     api_key = get_gemini_api_key()
     configured = bool(api_key and api_key != 'your_gemini_api_key_here')
+    repo_root = str(BACKEND_ROOT.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from LLM import get_router
+
+    router_status = get_router().status()
+    providers = {item['name']: item for item in router_status.get('providers', [])}
+    nvidia_configured = bool(providers.get('nvidia', {}).get('configured'))
     genai_ready = _module_available('google.genai')
     agent_sdk_ready = all(
         _module_available(mod)
-        for mod in ('langchain_google_genai', 'langgraph', 'langchain_mcp_adapters', 'mcp')
+        for mod in (
+            'langchain_google_genai',
+            'langchain_openai',
+            'langgraph',
+            'langchain_mcp_adapters',
+            'mcp',
+        )
     )
     return {
         'gemini_configured': configured,
-        'primary_model': _ACTIVE_MODEL or get_primary_model(),
+        'nvidia_configured': nvidia_configured,
+        'primary_model': router_status.get('active_model') or _ACTIVE_MODEL or get_primary_model(),
         'fallback_models': candidate_models(),
         'fallback_source': 'env' if configured_fallback_models() else (
             'discovered' if _DISCOVERY_CACHE.get('models') else 'none'
