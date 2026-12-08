@@ -29,14 +29,23 @@ function AuthModal({ onClose }) {
     setError('');
     try {
       if (mode === 'login') {
-        await loginUser({ email, password });
+        await loginUser({ email: email.trim(), password });
       } else {
-        await registerUser({ name, email, password });
+        await registerUser({ name: name.trim(), email: email.trim(), password });
       }
-      await syncProjectsFromBackend();
-      onClose();
+      useWorkbenchStore.getState().setAuthModalOpen(false);
+      onClose?.();
+      // Sync user projects in background after closing auth overlay so UI never stalls or blanks
+      syncProjectsFromBackend().catch(() => null);
     } catch (err) {
-      setError(err?.response?.data?.detail || err.message);
+      const detail = err?.response?.data?.detail;
+      setError(
+        typeof detail === 'string'
+          ? detail
+          : Array.isArray(detail)
+            ? detail.map((d) => d.msg || String(d)).join('; ')
+            : err.message || 'Authentication failed.'
+      );
     } finally {
       setBusy(false);
     }
@@ -367,8 +376,6 @@ export default function BriefMindWorkbench() {
       const initialState = useAppStore.getState();
       if (!initialState.authRequired || initialState.currentUser) {
         await syncProjectsFromBackend().catch(() => null);
-      } else {
-        useWorkbenchStore.getState().setAuthModalOpen(true);
       }
 
       const state = useAppStore.getState();
@@ -389,6 +396,35 @@ export default function BriefMindWorkbench() {
   }, [
     loadCurrentUser,
     loadAuthConfig,
+    loadCapabilities,
+    loadAgentStatus,
+    syncProjectsFromBackend,
+    handleSwitchProject,
+  ]);
+
+  // Whenever a user signs in or signs up, close any auth modal and hydrate their workspace cleanly
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    let cancelled = false;
+    useWorkbenchStore.getState().setAuthModalOpen(false);
+    (async () => {
+      await Promise.allSettled([
+        loadCapabilities(),
+        loadAgentStatus(),
+        syncProjectsFromBackend(),
+      ]);
+      if (cancelled) return;
+      const st = useAppStore.getState();
+      const firstId = st.activeProjectId || st.projects[0]?.id || null;
+      if (firstId) {
+        await handleSwitchProject(firstId);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    currentUser?.id,
     loadCapabilities,
     loadAgentStatus,
     syncProjectsFromBackend,
@@ -463,7 +499,7 @@ export default function BriefMindWorkbench() {
         data-theme={wb.theme}
         className="flex h-screen w-screen items-center justify-center bg-[var(--bm-bg)] text-[var(--bm-text)]"
       >
-        <AuthModal onClose={() => {}} />
+        <AuthModal onClose={() => wb.setAuthModalOpen(false)} />
       </div>
     );
   }
