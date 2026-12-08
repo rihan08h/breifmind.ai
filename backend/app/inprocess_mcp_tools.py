@@ -173,8 +173,9 @@ def build_intelligence_tools(
                     statement=statement,
                     category=category,
                     status=status,  # type: ignore[arg-type]
-                    approved=approved,
+                    approved=False,
                     rationale=rationale,
+                    allow_human_approval=False,
                 )
                 if not updated:
                     return json.dumps({'error': f'Requirement "{requirement_id}" not found.'})
@@ -230,9 +231,18 @@ def build_intelligence_tools(
             """Write or update Markdown content for one of the 12 Engineering Brief sections."""
             pid = _resolve_pid(project_id)
             with db_session() as db:
-                updated = update_section_in_project(db, pid, section_key, content)
+                project = get_project(db, pid)
+                if not project:
+                    return json.dumps({'error': f'Project "{pid}" not found.'})
+                updated = update_section_in_project(
+                    db,
+                    project,
+                    section_key,
+                    content,
+                    section_definitions=BRIEF_SECTIONS,
+                )
                 if not updated:
-                    return json.dumps({'error': f'Invalid project or section_key "{section_key}".'})
+                    return json.dumps({'error': f'Invalid section_key "{section_key}".'})
             return json.dumps({'ok': True, 'section_key': section_key})
 
         funcs.extend([

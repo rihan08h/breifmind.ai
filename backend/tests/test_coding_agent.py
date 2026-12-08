@@ -59,6 +59,40 @@ class CodingAgentTests(unittest.TestCase):
                 with self.assertRaises(coding_agent.CodeAgentError):
                     coding_agent.AgentWorkspace('../outside')
 
+    def test_static_project_preview_skips_unneeded_npm_install(self):
+        from app.sandbox_runtime import _detect_preview_command
+
+        with TemporaryDirectory() as temp_dir:
+            project = Path(temp_dir)
+            (project / 'index.html').write_text('<main>Calculator</main>', encoding='utf-8')
+            (project / 'package.json').write_text(
+                '{"scripts":{"dev":"live-server"}}',
+                encoding='utf-8',
+            )
+
+            command, mode = _detect_preview_command(project, 8080)
+
+        self.assertEqual(mode, 'static-http')
+        self.assertEqual(command[:3], [sys.executable, '-m', 'http.server'])
+        self.assertIn('--bind', command)
+
+    def test_node_project_preview_keeps_its_dev_server(self):
+        from app.sandbox_runtime import _detect_preview_command
+
+        with TemporaryDirectory() as temp_dir:
+            project = Path(temp_dir)
+            (project / 'index.html').write_text('<main>Calculator</main>', encoding='utf-8')
+            (project / 'package.json').write_text(
+                '{"scripts":{"dev":"vite"},"devDependencies":{"vite":"^6.0.0"}}',
+                encoding='utf-8',
+            )
+
+            command, mode = _detect_preview_command(project, 8080)
+
+        self.assertEqual(mode, 'vite-hmr')
+        self.assertIn('run', command)
+        self.assertIn('dev', command)
+
     def test_mcp_file_tools_are_scoped_to_the_project_workspace(self):
         from langchain_mcp_adapters.tools import load_mcp_tools
         from mcp import ClientSession, StdioServerParameters

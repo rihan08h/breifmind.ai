@@ -121,7 +121,10 @@ class AgentWorkspace:
 
     def list_files(self) -> list[str]:
         files = []
+        skip_dirs = {'node_modules', '.git', '__pycache__', '.venv', 'dist', '.next'}
         for path in self.root.rglob('*'):
+            if any(part in skip_dirs for part in path.relative_to(self.root).parts):
+                continue
             if path.is_symlink() or not path.is_file():
                 continue
             try:
@@ -130,6 +133,22 @@ class AgentWorkspace:
                 continue
             files.append(path.relative_to(self.root).as_posix())
         return sorted(files)[:MAX_FILES]
+
+    def list_folders(self) -> list[str]:
+        folders = []
+        skip_dirs = {'node_modules', '.git', '__pycache__', '.venv', 'dist', '.next'}
+        for path in self.root.rglob('*'):
+            if path.is_symlink() or not path.is_dir():
+                continue
+            rel_parts = path.relative_to(self.root).parts
+            if any(part in skip_dirs for part in rel_parts):
+                continue
+            try:
+                path.resolve().relative_to(self.root)
+            except ValueError:
+                continue
+            folders.append(path.relative_to(self.root).as_posix())
+        return sorted(folders)[:MAX_FILES]
 
     def read_file(self, path: str) -> dict[str, Any]:
         try:
@@ -170,10 +189,36 @@ class AgentWorkspace:
     def delete_file(self, path: str) -> dict[str, Any]:
         try:
             target = self._target(path)
+            if target.is_dir():
+                shutil.rmtree(target)
+                return {'deleted': path}
             if not target.is_file():
                 return {'error': 'File does not exist.'}
             target.unlink()
             return {'deleted': path}
+        except (CodeAgentError, OSError) as exc:
+            return {'error': str(exc)}
+
+    def create_folder(self, path: str) -> dict[str, Any]:
+        try:
+            target = self._target(path)
+            target.mkdir(parents=True, exist_ok=True)
+            # Keep a tiny .gitkeep only if needed? No — expose folders cleanly via list_entries or create empty dir
+            return {'created_folder': path}
+        except (CodeAgentError, OSError) as exc:
+            return {'error': str(exc)}
+
+    def rename_path(self, old_path: str, new_path: str) -> dict[str, Any]:
+        try:
+            src = self._target(old_path)
+            dst = self._target(new_path)
+            if not src.exists():
+                return {'error': 'Source path does not exist.'}
+            if dst.exists():
+                return {'error': 'Destination path already exists.'}
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src.rename(dst)
+            return {'old_path': old_path, 'new_path': new_path}
         except (CodeAgentError, OSError) as exc:
             return {'error': str(exc)}
 

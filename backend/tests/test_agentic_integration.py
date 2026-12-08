@@ -157,6 +157,48 @@ class AgenticIntegrationTests(unittest.TestCase):
         self.assertEqual(result.value, 'ok-fallback')
         self.assertGreaterEqual(len(calls), 3)
 
+    def test_slow_structured_model_falls_back_to_fast_model_without_long_chain(self):
+        calls = []
+
+        class _FakeResponse:
+            parsed = _DummyDraft(value='fast-fallback')
+            text = None
+
+        class _FakeModels:
+            def generate_content(self, *, model, **_kwargs):
+                calls.append(model)
+                if model == 'gemini-3.6-flash':
+                    raise RuntimeError('504 DEADLINE_EXCEEDED: request timed out')
+                return _FakeResponse()
+
+        class _FakeClient:
+            def __init__(self, api_key, **_kwargs):
+                self.models = _FakeModels()
+
+        with (
+            patch.object(gemini_client, '_ACTIVE_MODEL', None),
+            patch.object(
+                gemini_client,
+                'candidate_models',
+                return_value=[
+                    'gemini-3.6-flash',
+                    'gemini-2.0-pro',
+                    'gemini-3.5-flash-lite',
+                    'gemini-3.7-flash',
+                ],
+            ),
+            patch.dict(os.environ, {'GEMINI_API_KEY': 'test-key-value'}, clear=False),
+            patch('google.genai.Client', _FakeClient),
+        ):
+            result = gemini_client.generate_structured_with_fallback(
+                'test prompt',
+                _DummyDraft,
+                max_retries=0,
+            )
+
+        self.assertEqual(result.value, 'fast-fallback')
+        self.assertEqual(calls, ['gemini-3.6-flash', 'gemini-3.5-flash-lite'])
+
     def test_knowledge_store_and_briefmind_mcp_tools(self):
         with TemporaryDirectory() as temp_dir:
             db_path = str(Path(temp_dir) / 'test_briefmind.db')

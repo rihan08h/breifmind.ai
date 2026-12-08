@@ -1,10 +1,14 @@
+import asyncio
 from io import BytesIO
+import json
+import logging
 import os
 import sqlite3
-from typing import List, Optional
+from typing import Any, List, Optional
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, WebSocket
+from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 import httpx
@@ -19,7 +23,20 @@ from .pipeline_jobs import (
     start_pipeline_job,
     stream_job_events,
 )
-from .sandbox_runtime import run_terminal_websocket, supervisor
+from .sandbox_runtime import run_terminal_websocket, runtime_isolation_status, supervisor
+from .tasks_and_artifacts import (
+    capture_workspace_snapshot,
+    compute_workspace_changes,
+    create_agent_task,
+    get_agent_task,
+    list_active_build_tasks,
+    list_agent_tasks,
+    list_artifacts,
+    recover_interrupted_build_tasks,
+    revert_workspace_file,
+    save_artifact,
+    update_agent_task_status,
+)
 from .ai_interface import (
     AIServiceError,
     BRIEF_SECTIONS,
@@ -81,10 +98,12 @@ from .schemas import (
     BuildFromBriefRequest,
     CodeAgentRequest,
     CompileBriefRequest,
+    CreateAgentTaskRequest,
     CreateBriefVersionRequest,
     CreateRequirementRequest,
     InitBuildWorkspaceRequest,
     ModelProbeRequest,
+    RevertWorkspaceFileRequest,
     ReviewRequirementRequest,
     StartPipelineRequest,
     ProjectAgentMessage,
@@ -100,6 +119,7 @@ from .schemas import (
 )
 
 init_db()
+logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title='BriefMind AI — Development Backend',
@@ -136,6 +156,17 @@ def get_db():
     db = get_connection()
     try:
         yield db
+    finally:
+        db.close()
+
+
+@app.on_event('startup')
+def recover_interrupted_builds():
+    db = get_connection()
+    try:
+        recovered = recover_interrupted_build_tasks(db)
+        if recovered:
+            logger.warning('Marked %s interrupted build task(s) as failed.', recovered)
     finally:
         db.close()
 
@@ -222,7 +253,9 @@ def health_check():
 
 @app.get('/api/system/capabilities')
 def api_system_capabilities():
-    return get_capabilities()
+    cap = get_capabilities()
+    cap['runtime_isolation'] = runtime_isolation_status()
+    return cap
 
 
 @app.get('/api/system/diagnostics')
@@ -291,6 +324,7 @@ def api_review_requirement(
         req_id,
         status=next_status,
         approved=next_approved,
+        allow_human_approval=True,
     )
     if not updated:
         raise HTTPException(status_code=404, detail='Requirement not found')
@@ -370,16 +404,21 @@ def api_init_agent_build(
     return save_agent_build(db, record)
 
 
-@app.get('/api/agent/builds/{build_id}', response_model=AgentBuildRecord)
+@app.get('/api/agent/builds/{build_id}')
 def api_get_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_db)):
     record = get_agent_build(db, build_id)
     if not record:
         raise HTTPException(status_code=404, detail='Code builder session not found')
+    folders: list[str] = []
     try:
-        record.files = AgentWorkspace(build_id).list_files()
+        ws = AgentWorkspace(build_id)
+        record.files = ws.list_files()
+        folders = ws.list_folders()
     except CodeAgentError:
         pass
-    return record
+    data = record.model_dump()
+    data['folders'] = folders
+    return data
 
 
 @app.delete('/api/agent/builds/{build_id}')
@@ -420,6 +459,75 @@ def api_write_generated_file(
     if 'error' in result:
         raise HTTPException(status_code=400, detail=result['error'])
 
+    files = workspace.list_files()
+    record = get_agent_build(db, build_id)
+    if record:
+        record.files = files
+        record.updated_at = _now_iso()
+        save_agent_build(db, record)
+    return {**result, 'files': files}
+
+
+class CreateFolderRequest(BaseModel):
+    path: str
+
+
+class RenamePathRequest(BaseModel):
+    old_path: str
+    new_path: str
+
+
+@app.post('/api/agent/builds/{build_id}/folders')
+def api_create_generated_folder(
+    build_id: str,
+    payload: CreateFolderRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    try:
+        workspace = AgentWorkspace(build_id)
+        result = workspace.create_folder(payload.path)
+    except CodeAgentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if 'error' in result:
+        raise HTTPException(status_code=400, detail=result['error'])
+    return {**result, 'files': workspace.list_files(), 'folders': workspace.list_folders()}
+
+
+@app.post('/api/agent/builds/{build_id}/rename')
+def api_rename_generated_path(
+    build_id: str,
+    payload: RenamePathRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    try:
+        workspace = AgentWorkspace(build_id)
+        result = workspace.rename_path(payload.old_path, payload.new_path)
+    except CodeAgentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if 'error' in result:
+        raise HTTPException(status_code=400, detail=result['error'])
+    files = workspace.list_files()
+    record = get_agent_build(db, build_id)
+    if record:
+        record.files = files
+        record.updated_at = _now_iso()
+        save_agent_build(db, record)
+    return {**result, 'files': files}
+
+
+@app.delete('/api/agent/builds/{build_id}/files/{file_path:path}')
+def api_delete_generated_file(
+    build_id: str,
+    file_path: str,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    try:
+        workspace = AgentWorkspace(build_id)
+        result = workspace.delete_file(file_path)
+    except CodeAgentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if 'error' in result:
+        raise HTTPException(status_code=400, detail=result['error'])
     files = workspace.list_files()
     record = get_agent_build(db, build_id)
     if record:
@@ -497,6 +605,8 @@ def api_build_process_start(build_id: str):
         return supervisor.start(build_id)
     except CodeAgentError as exc:
         _raise_code_agent_http_error(exc)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post('/api/agent/builds/{build_id}/process/stop')
@@ -510,6 +620,8 @@ def api_build_process_restart(build_id: str):
         return supervisor.restart(build_id)
     except CodeAgentError as exc:
         _raise_code_agent_http_error(exc)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.api_route('/api/agent/builds/{build_id}/preview', methods=['GET', 'HEAD'])
@@ -546,9 +658,249 @@ async def api_build_terminal_ws(websocket: WebSocket, build_id: str):
     await run_terminal_websocket(websocket, build_id)
 
 
+@app.get('/api/agent/builds/{build_id}/changes')
+def api_build_changes(build_id: str, db: sqlite3.Connection = Depends(get_db)):
+    try:
+        return compute_workspace_changes(db, build_id)
+    except CodeAgentError as exc:
+        _raise_code_agent_http_error(exc)
+
+
+@app.post('/api/agent/builds/{build_id}/snapshot')
+def api_build_snapshot(
+    build_id: str,
+    label: str = 'checkpoint',
+    db: sqlite3.Connection = Depends(get_db),
+):
+    try:
+        return capture_workspace_snapshot(db, build_id, label=label)
+    except CodeAgentError as exc:
+        _raise_code_agent_http_error(exc)
+
+
+@app.post('/api/agent/builds/{build_id}/revert')
+def api_build_revert(
+    build_id: str,
+    payload: RevertWorkspaceFileRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    try:
+        return revert_workspace_file(db, build_id, payload.path)
+    except (CodeAgentError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get('/api/tasks')
+def api_list_tasks(
+    project_id: Optional[str] = None,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return {'tasks': list_agent_tasks(db, project_id=project_id)}
+
+
+@app.post('/api/tasks')
+def api_create_task(
+    payload: CreateAgentTaskRequest,
+    user: Optional[UserProfile] = Depends(get_optional_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    task = create_agent_task(
+        db,
+        project_id=payload.project_id,
+        build_id=payload.build_id,
+        title=payload.title,
+        mode=payload.mode,
+        model_preference=payload.model_preference,
+        prompt=payload.prompt,
+        created_by=user.email if user else 'workspace-user',
+    )
+    if payload.mode == 'planning' and payload.project_id:
+        project = get_project(db, payload.project_id)
+        if project:
+            intel = analyze_project_intelligence(project, db=db)
+            plan_content = {
+                'objective': payload.prompt or project.original_prompt,
+                'project_title': project.title,
+                'domain': project.domain,
+                'approved_requirements': [
+                    {'code': r.code, 'category': r.category, 'statement': r.statement}
+                    for r in project.requirements
+                    if r.approved is True
+                ],
+                'pending_requirements': [
+                    {'code': r.code, 'status': r.status, 'statement': r.statement}
+                    for r in project.requirements
+                    if r.approved is not True
+                ],
+                'readiness_gate': intel['validation_gate'],
+                'dependency_order': intel['dependency_graph'].get('topological_order', []),
+                'cycles': intel['dependency_graph'].get('cycles', []),
+                'verification_plan': [
+                    'Verify all human-approved requirements have mapped source files',
+                    'Run frontend build and backend unit/API tests inside isolated sandbox',
+                    'Verify runtime startup and browser acceptance checks',
+                ],
+            }
+            art = save_artifact(
+                db,
+                project_id=project.id,
+                task_id=task['id'],
+                kind='implementation_plan',
+                title=f'Implementation Plan — {project.title}',
+                content=plan_content,
+                created_by=user.email if user else 'workspace-user',
+            )
+            task = update_agent_task_status(
+                db,
+                task['id'],
+                status='AWAITING_REVIEW',
+                message='Implementation plan generated; awaiting human review before execution.',
+                plan_artifact_id=art['id'],
+            )
+    return task
+
+
+@app.get('/api/tasks/{task_id}')
+def api_get_task(task_id: str, db: sqlite3.Connection = Depends(get_db)):
+    task = get_agent_task(db, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail='Agent task not found')
+    return task
+
+
+@app.post('/api/tasks/{task_id}/approve')
+def api_approve_task(
+    task_id: str,
+    user: Optional[UserProfile] = Depends(get_optional_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    task = get_agent_task(db, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail='Agent task not found')
+    reviewer = user.email if user else 'workspace-reviewer'
+    return update_agent_task_status(
+        db,
+        task_id,
+        status='QUEUED',
+        message=f'Plan approved by {reviewer}; queued for execution.',
+    )
+
+
+@app.post('/api/tasks/{task_id}/cancel')
+def api_cancel_task(task_id: str, db: sqlite3.Connection = Depends(get_db)):
+    updated = update_agent_task_status(
+        db,
+        task_id,
+        status='CANCELLED',
+        message='Task cancelled by user.',
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail='Agent task not found')
+    return updated
+
+
+@app.get('/api/projects/{project_id}/artifacts')
+def api_list_project_artifacts(
+    project_id: str,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project not found')
+    return {'project_id': project_id, 'artifacts': list_artifacts(db, project_id)}
+
+
 @app.get('/api/projects', response_model=List[ProjectSummary])
 def api_list_projects(db: sqlite3.Connection = Depends(get_db)):
     return list_projects(db)
+
+
+class CreateEmptyProjectRequest(BaseModel):
+    name: str
+
+
+class DiscoverInProjectRequest(BaseModel):
+    prompt: str
+
+
+@app.post('/api/projects/empty', response_model=ProjectRecord)
+def api_create_empty_project(
+    payload: CreateEmptyProjectRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    name = (payload.name or '').strip()
+    if not name:
+        raise HTTPException(status_code=400, detail='Project name is required.')
+    ts = _now_iso()
+    project_id = f'proj-{uuid.uuid4().hex[:8]}'
+    record = ProjectRecord(
+        id=project_id,
+        title=name,
+        domain='Workspace',
+        stage='INTAKE',
+        clarity_score=0,
+        original_prompt='',
+        discovery_summary='',
+        requirements=[],
+        questions=[],
+        conflicts=[],
+        sections=[],
+        created_at=ts,
+        updated_at=ts,
+    )
+    saved = save_project(db, record)
+    # Initialize an empty workspace folder strictly linked to this project
+    build_id = f'build-{uuid.uuid4().hex[:12]}'
+    AgentWorkspace(build_id, linked_project_id=project_id)
+    save_agent_build(
+        db,
+        AgentBuildRecord(
+            id=build_id,
+            title=name,
+            linked_project_id=project_id,
+            files=[],
+            messages=[],
+            tool_trace=[],
+            model_used='',
+            created_at=ts,
+            updated_at=ts,
+        ),
+    )
+    return saved
+
+
+@app.post('/api/projects/{project_id}/discover', response_model=ProjectRecord)
+def api_discover_in_project(
+    project_id: str,
+    payload: DiscoverInProjectRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project not found')
+    prompt = (payload.prompt or '').strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail='Prompt is required.')
+    try:
+        extracted = extract_initial_requirements(
+            prompt=prompt,
+            title=project.title,
+        )
+    except AIServiceError as exc:
+        _raise_ai_http_error(exc)
+
+    # Preserve the user's exact project name!
+    project.original_prompt = prompt
+    project.domain = extracted.domain or project.domain
+    project.discovery_summary = extracted.summary
+    project.requirements = extracted.requirements
+    project.questions = extracted.questions
+    project.conflicts = []
+    project.turn_count = 1
+    project.stage = 'INTERVIEW' if any(not q.answered for q in project.questions) else 'VALIDATION'
+    project.clarity_score = compute_clarity_score(project)
+    project.updated_at = _now_iso()
+    return save_project(db, project)
 
 
 @app.post('/api/projects/analyze', response_model=ProjectRecord)
@@ -679,6 +1031,16 @@ async def api_build_from_brief(
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
 
+    intel = analyze_project_intelligence(project, db=db)
+    if payload.mode == 'verified' and not intel['validation_gate']['ready_for_build']:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                'message': 'Development readiness gate blocked build. Approve all requirements and resolve blockers, or explicitly select prototype mode.',
+                'blocking_reasons': intel['validation_gate']['blocking_reasons'],
+            },
+        )
+
     custom_prompt = (payload.message or '').strip()
     prompt = custom_prompt or (
         f'Build a complete, runnable web application for the BriefMind project "{project.title}" '
@@ -712,6 +1074,377 @@ async def api_build_from_brief(
     }
 
 
+class ApproveSummaryRequest(BaseModel):
+    confirmed_by_user: bool = False
+    note: str = ''
+
+
+class AutonomousBuildRequest(BaseModel):
+    build_id: Optional[str] = None
+    message: Optional[str] = None
+    start_preview: bool = True
+
+
+def _ensure_runnable_package_json(build_id: str) -> None:
+    """If a static HTML/JS app has package.json without a 'dev' script, add a zero-dependency Node server script."""
+    ws = AgentWorkspace(build_id)
+    pkg_path = ws.root / 'package.json'
+    if not pkg_path.is_file():
+        return
+    try:
+        pkg = json.loads(pkg_path.read_text(encoding='utf-8'))
+        scripts = pkg.get('scripts') or {}
+        if 'dev' not in scripts and (ws.root / 'index.html').is_file():
+            scripts['dev'] = (
+                "node -e \"const http=require('http'),fs=require('fs'),path=require('path');"
+                "const m={'.html':'text/html','.js':'application/javascript','.css':'text/css','.json':'application/json'};"
+                "http.createServer((q,s)=>{const f=path.join('.',q.url==='/'?'index.html':q.url.split('?')[0]);"
+                "fs.readFile(f,(e,d)=>{if(e){s.writeHead(404);return s.end('Not found');}"
+                "s.writeHead(200,{'Content-Type':m[path.extname(f)]||'text/plain'});s.end(d);});})"
+                ".listen(process.env.PORT||3000,()=>console.log('App running on http://localhost:'+(process.env.PORT||3000)));\""
+            )
+            pkg['scripts'] = scripts
+            pkg_path.write_text(json.dumps(pkg, indent=2), encoding='utf-8')
+    except Exception:
+        pass
+
+
+@app.post('/api/projects/{project_id}/approve-summary')
+def api_approve_requirement_summary(
+    project_id: str,
+    payload: ApproveSummaryRequest,
+    user: Optional[UserProfile] = Depends(get_optional_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    if not payload.confirmed_by_user:
+        raise HTTPException(
+            status_code=400,
+            detail='Explicit user confirmation (confirmed_by_user=true) is required to approve requirements.',
+        )
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+
+    open_conflicts = [c for c in project.conflicts if not c.resolved]
+    if open_conflicts:
+        raise HTTPException(
+            status_code=409,
+            detail=f'Resolve {len(open_conflicts)} open requirement conflict(s) before approving.',
+        )
+    missing_reqs = [r for r in project.requirements if r.status == 'MISSING']
+    if missing_reqs:
+        raise HTTPException(
+            status_code=409,
+            detail=f'{len(missing_reqs)} missing requirement gap(s) must be clarified before approving.',
+        )
+
+    reviewer = user.email if user else 'workspace-user'
+    ts = _now_iso()
+    for req in project.requirements:
+        if not req.approved:
+            req.approved = True
+            if req.status == 'UNVERIFIED':
+                req.status = 'CONFIRMED'
+            req.is_blocker = False
+            db.execute(
+                """
+                INSERT INTO requirement_reviews (id, project_id, requirement_id, decision, reviewer, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f'rev-{uuid.uuid4().hex[:10]}',
+                    project_id,
+                    req.id,
+                    'approve',
+                    reviewer,
+                    payload.note or 'Approved requirement summary in conversation',
+                    ts,
+                ),
+            )
+
+    project.clarity_score = compute_clarity_score(project)
+    project.updated_at = ts
+    saved = save_project(db, project)
+    intel = analyze_project_intelligence(saved, db=db)
+    return {'project': saved.model_dump(), 'intelligence': intel}
+
+
+async def _run_autonomous_build_task(
+    project_id: str,
+    task_id: str,
+    target_build_id: Optional[str],
+    user_message: Optional[str],
+    start_preview: bool,
+    artifact: dict[str, Any],
+    plan_md: str,
+) -> None:
+    db = get_connection()
+    try:
+        project = get_project(db, project_id)
+        if not project:
+            raise RuntimeError('Project was deleted before its build started.')
+
+        steps: list[dict[str, Any]] = []
+        if len(project.sections) < 12:
+            try:
+                project.sections = await asyncio.to_thread(compile_12_section_brief, project)
+                project.stage = 'COMPILED'
+                project.clarity_score = compute_clarity_score(project)
+                project.updated_at = _now_iso()
+                project = save_project(db, project)
+                create_brief_version(
+                    db,
+                    project,
+                    created_by='autonomous-builder',
+                    note='Auto-compiled 12-section Engineering Brief',
+                )
+                steps.append({
+                    'stage': 'brief',
+                    'status': 'done',
+                    'detail': 'Compiled 12-section engineering brief.',
+                })
+            except AIServiceError as exc:
+                steps.append({
+                    'stage': 'brief',
+                    'status': 'warning',
+                    'detail': f'Brief compilation skipped ({exc}); proceeding directly from approved requirements.',
+                })
+        else:
+            steps.append({
+                'stage': 'brief',
+                'status': 'done',
+                'detail': 'Using existing 12-section engineering brief.',
+            })
+
+        req_lines = '\n'.join(f'- {r.category}: {r.statement}' for r in project.requirements)
+        custom_prompt = (user_message or '').strip()
+        prompt = custom_prompt or (
+            f'Build a complete, polished, runnable web application for "{project.title}" '
+            f'(domain: {project.domain}).\n'
+            f'User request: {project.original_prompt}\n'
+            f'Approved requirements:\n{req_lines}\n\n'
+            'You already have all approved requirements above — do NOT call get_project_context or get_brief_sections. '
+            'Immediately call `write_multiple_project_files` ONCE to write all required files '
+            '(index.html, styles.css, app.js, package.json with a working dev script, and README.md), '
+            'then reply with a short 2-sentence summary.'
+        )
+
+        update_agent_task_status(
+            db,
+            task_id,
+            status='BUILDING',
+            message='Generating application files.',
+            plan_artifact_id=artifact['id'],
+            build_id=target_build_id,
+        )
+        result = await answer_with_agent_async(
+            message=prompt,
+            project_id=target_build_id,
+            history=[],
+            linked_project_id=project.id,
+        )
+
+        resolved_build_id = result['build_id']
+        _ensure_runnable_package_json(resolved_build_id)
+        try:
+            ws = AgentWorkspace(resolved_build_id)
+            ws.write_file('docs/ENGINEERING_BRIEF.md', render_brief_markdown(project))
+            ws.write_file('docs/IMPLEMENTATION_PLAN.md', plan_md)
+        except Exception:
+            logger.exception('Could not write build documentation for task %s', task_id)
+        build_record = _persist_agent_build(
+            db,
+            build_id=resolved_build_id,
+            linked_project_id=project.id,
+            user_message=prompt,
+            result=result,
+            fallback_title=f'{project.title} — Workspace',
+        )
+        try:
+            capture_workspace_snapshot(db, resolved_build_id, label='autonomous-build')
+        except Exception:
+            logger.exception('Could not capture workspace snapshot for task %s', task_id)
+        steps.append({
+            'stage': 'code',
+            'status': 'done',
+            'detail': f'Generated {len(build_record.files)} workspace file(s).',
+        })
+
+        runtime_status: Optional[dict[str, Any]] = None
+        if start_preview:
+            update_agent_task_status(
+                db,
+                task_id,
+                status='TESTING',
+                message='Starting and checking the live preview.',
+                build_id=resolved_build_id,
+            )
+            try:
+                runtime_status = await asyncio.to_thread(supervisor.restart, resolved_build_id)
+                if runtime_status.get('running'):
+                    steps.append({
+                        'stage': 'preview',
+                        'status': 'done',
+                        'detail': f"Live preview running on port {runtime_status.get('port')}.",
+                    })
+                else:
+                    steps.append({
+                        'stage': 'preview',
+                        'status': 'warning',
+                        'detail': 'Preview server exited; inspect Output or Terminal logs.',
+                    })
+            except Exception as exc:
+                steps.append({
+                    'stage': 'preview',
+                    'status': 'warning',
+                    'detail': f'Preview unavailable: {exc}',
+                })
+
+        task_result = {
+            'project': project.model_dump(),
+            'build': {'id': build_record.id, 'files': build_record.files},
+            'runtime': runtime_status,
+            'artifact': artifact,
+            'steps': steps,
+        }
+        update_agent_task_status(
+            db,
+            task_id,
+            status='COMPLETED',
+            plan_artifact_id=artifact['id'],
+            build_id=resolved_build_id,
+            message='Autonomous build completed',
+            result=task_result,
+        )
+    except Exception as exc:
+        logger.exception('Autonomous build task %s failed', task_id)
+        update_agent_task_status(
+            db,
+            task_id,
+            status='FAILED',
+            error=str(exc)[:500],
+            message='Autonomous build failed.',
+        )
+    finally:
+        db.close()
+
+
+@app.post('/api/projects/{project_id}/autonomous-build', status_code=202)
+async def api_autonomous_build(
+    project_id: str,
+    payload: AutonomousBuildRequest,
+    background_tasks: BackgroundTasks,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+
+    intel = analyze_project_intelligence(project, db=db)
+    if not intel['validation_gate']['development_ready']:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                'message': 'Requirements are not yet verified and approved for autonomous build.',
+                'blocking_reasons': intel['validation_gate']['blocking_reasons'],
+            },
+        )
+
+    target_build_id = payload.build_id
+    if target_build_id:
+        existing_b = get_agent_build(db, target_build_id)
+        if existing_b and existing_b.linked_project_id and existing_b.linked_project_id != project.id:
+            target_build_id = None
+    if not target_build_id:
+        linked_builds = list_agent_builds(db, linked_project_id=project.id)
+        if linked_builds:
+            target_build_id = linked_builds[0].id
+
+    active_builds = list_active_build_tasks(db)
+    active_build = next((task for task in active_builds if task['project_id'] == project.id), None)
+    if active_build:
+        return {
+            'task_id': active_build['id'],
+            'project_id': project.id,
+            'build_id': active_build['build_id'],
+            'status': active_build['status'],
+            'reused': True,
+        }
+    if active_builds:
+        active_build = active_builds[0]
+        running_project = get_project(db, active_build['project_id'])
+        running_project_title = (
+            running_project.title if running_project else active_build['title'][6:]
+        )
+        raise HTTPException(
+            status_code=409,
+            detail={
+                'message': (
+                    f'Another project build is already running for "{running_project_title}". '
+                    'Wait for it to finish before starting a new project build.'
+                ),
+                'active_project_id': active_build['project_id'],
+                'active_task_id': active_build['id'],
+                'active_status': active_build['status'],
+            },
+        )
+
+    plan_md = '\n'.join([
+        f'# Implementation Plan — {project.title}',
+        '',
+        f'**Domain:** {project.domain} · **Clarity:** {project.clarity_score}%',
+        '',
+        '## Approved Requirements',
+        *[f'- **{r.code}** ({r.category}): {r.statement}' for r in project.requirements],
+        '',
+        '## Execution Plan',
+        '1. Generate modular application source code grounded in the approved requirements.',
+        '2. Ensure runnable workspace scripts and baseline snapshot.',
+        '3. Start isolated live preview server and verify reachability.',
+    ])
+    task = create_agent_task(
+        db,
+        project_id=project.id,
+        build_id=target_build_id,
+        title=f'Build {project.title}',
+        mode='execution',
+        prompt=payload.message or f'Implement verified specification for {project.title}',
+    )
+    artifact = save_artifact(
+        db,
+        project_id=project.id,
+        task_id=task['id'],
+        kind='implementation_plan',
+        title=f'Implementation Plan — {project.title}',
+        content={'markdown': plan_md},
+    )
+    task = update_agent_task_status(
+        db,
+        task['id'],
+        status='PLANNING',
+        message='Build accepted; preparing the application plan.',
+        plan_artifact_id=artifact['id'],
+        build_id=target_build_id,
+    )
+
+    background_tasks.add_task(
+        _run_autonomous_build_task,
+        project.id,
+        task['id'],
+        target_build_id,
+        payload.message,
+        payload.start_preview,
+        artifact,
+        plan_md,
+    )
+    return {
+        'task_id': task['id'],
+        'status': task['status'],
+        'project_id': project.id,
+        'build_id': target_build_id,
+    }
+
+
 @app.post('/api/projects/{project_id}/answer', response_model=ProjectRecord)
 def api_answer_question(
     project_id: str,
@@ -739,11 +1472,13 @@ def api_answer_question(
         for req in project.requirements:
             if req.id == result.resolved_req_id:
                 req.statement = result.resolved_statement or payload.answer.strip()
+                req.source_quote = payload.answer.strip()
                 req.status = 'CONFIRMED'
                 req.provenance = 'Clarified in Q&A'
                 req.source_turn = project.turn_count
                 req.is_blocker = False
-                req.approved = True
+                # Model resolution cannot self-certify human approval
+                req.approved = False
 
     if result.new_requirements:
         project.requirements.extend(result.new_requirements)
@@ -952,6 +1687,15 @@ def api_start_pipeline(
     project = get_project(db, project_id)
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
+    intel = analyze_project_intelligence(project, db=db)
+    if payload.mode == 'verified' and not intel['validation_gate']['ready_for_build']:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                'message': 'Development readiness gate blocked pipeline start. Resolve blockers or explicitly choose mode="prototype".',
+                'blocking_reasons': intel['validation_gate']['blocking_reasons'],
+            },
+        )
     job = start_pipeline_job(
         project,
         execute_in_sandbox=payload.execute_in_sandbox,

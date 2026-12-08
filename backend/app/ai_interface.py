@@ -194,14 +194,16 @@ def _to_requirement(
         'MISSING': 'Unresolved Gap',
         'UNVERIFIED': 'AI Assumption',
     }[draft.status]
-    depends_on = []
+    depends_on: list[str] = []
+    self_id = id_map[index] if (id_map and 0 <= index < len(id_map)) else _uid('req')
     for dependency in draft.depends_on:
-        if id_map is None or dependency < 0 or dependency >= len(id_map):
-            raise AIServiceError('Gemini returned an invalid requirement dependency.')
-        depends_on.append(id_map[dependency])
+        if id_map is not None and 0 <= dependency < len(id_map):
+            dep_id = id_map[dependency]
+            if dep_id != self_id and dep_id not in depends_on:
+                depends_on.append(dep_id)
 
     return RequirementNode(
-        id=id_map[index] if id_map else _uid('req'),
+        id=self_id,
         code=f'REQ-{index + 1}',
         category=draft.category.strip(),
         statement=draft.statement.strip(),
@@ -210,7 +212,7 @@ def _to_requirement(
         provenance=provenance,
         source_turn=turn,
         is_blocker=draft.is_blocker,
-        approved=draft.status == 'CONFIRMED',
+        approved=False,
         depends_on=depends_on,
     )
 
@@ -249,9 +251,8 @@ def extract_initial_requirements(
     for item in draft.questions:
         target_id = None
         if item.target_requirement_index is not None:
-            if not 0 <= item.target_requirement_index < len(requirements):
-                raise AIServiceError('Gemini returned an invalid question target.')
-            target_id = requirements[item.target_requirement_index].id
+            if 0 <= item.target_requirement_index < len(requirements):
+                target_id = requirements[item.target_requirement_index].id
         questions.append(
             SmartQuestion(
                 id=_uid('q'),
@@ -296,8 +297,16 @@ def process_interview_answer(
     if not isinstance(draft, InterviewAnalysisDraft):
         raise AIServiceError('Gemini returned an invalid interview response.')
 
+    new_req_ids = [_uid('req') for _ in draft.new_requirements]
+    all_req_ids = [r.id for r in project.requirements] + new_req_ids
+    base_offset = len(project.requirements)
     new_requirements = [
-        _to_requirement(item, len(project.requirements) + index, project.turn_count + 1)
+        _to_requirement(
+            item,
+            base_offset + index,
+            project.turn_count + 1,
+            id_map=all_req_ids,
+        )
         for index, item in enumerate(draft.new_requirements)
     ]
     detected_conflicts = []
@@ -307,7 +316,7 @@ def process_interview_answer(
             None,
         )
         if existing is None or not 0 <= conflict.new_requirement_index < len(new_requirements):
-            raise AIServiceError('Gemini returned an invalid conflict reference.')
+            continue
         new_requirement = new_requirements[conflict.new_requirement_index]
         new_requirement.status = 'CONFLICT'
         new_requirement.provenance = 'Clarified in Q&A'
@@ -330,7 +339,7 @@ def process_interview_answer(
         target_id = draft.next_question.target_requirement_id
         valid_requirement_ids = {item.id for item in project.requirements + new_requirements}
         if target_id is not None and target_id not in valid_requirement_ids:
-            raise AIServiceError('Gemini returned an invalid next-question target.')
+            target_id = None
         next_question = SmartQuestion(
             id=_uid('q'),
             target_req_id=target_id,

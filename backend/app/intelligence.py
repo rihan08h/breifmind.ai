@@ -66,32 +66,49 @@ def verify_requirement_evidence(
     req: RequirementNode,
     corpus: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Deterministically verify whether a requirement is grounded in client turns."""
+    """Deterministically verify literal evidence in client turns.
+
+    ONLY exact Unicode-normalized literal substring matches count as `literal_verified`.
+    Token overlap produces `candidate_passage` (unverified hint) and NEVER certifies a requirement.
+    """
+    candidates_to_check = [
+        ('source_quote', normalize_unicode_text(req.source_quote or '').lower()),
+        ('statement', normalize_unicode_text(req.statement).lower()),
+    ]
+    for field_name, needle in candidates_to_check:
+        if not needle or len(needle) < 4:
+            continue
+        for item in corpus:
+            idx = item['norm'].find(needle)
+            if idx != -1:
+                return {
+                    'requirement_id': req.id,
+                    'code': req.code,
+                    'match': 'exact_literal',
+                    'verified': True,
+                    'matched_field': field_name,
+                    'overlap_ratio': 1.0,
+                    'matched_turn': item['turn'],
+                    'matched_source': item['source'],
+                    'span': [idx, idx + len(needle)],
+                    'excerpt': item['raw'][:240],
+                }
+
     stmt_norm = normalize_unicode_text(req.statement).lower()
-    if not stmt_norm:
-        return {'requirement_id': req.id, 'code': req.code, 'match': 'unverified', 'overlap_ratio': 0.0, 'matched_turn': None}
-
-    # 1. Exact substring match in any normalized client turn
-    for item in corpus:
-        if stmt_norm in item['norm']:
-            idx = item['norm'].find(stmt_norm)
-            return {
-                'requirement_id': req.id,
-                'code': req.code,
-                'match': 'exact_literal',
-                'overlap_ratio': 1.0,
-                'matched_turn': item['turn'],
-                'matched_source': item['source'],
-                'span': [idx, idx + len(stmt_norm)],
-            }
-
-    # 2. Content-token grounding across client turns
     req_tokens = {tok for tok in _WORD_RE.findall(stmt_norm) if tok not in _STOPWORDS}
     if not req_tokens:
-        return {'requirement_id': req.id, 'code': req.code, 'match': 'unverified', 'overlap_ratio': 0.0, 'matched_turn': None}
+        return {
+            'requirement_id': req.id,
+            'code': req.code,
+            'match': 'unverified',
+            'verified': False,
+            'overlap_ratio': 0.0,
+            'matched_turn': None,
+        }
 
     corpus_tokens: set[str] = set()
     best_turn = None
+    best_excerpt = None
     best_turn_hits = 0
     for item in corpus:
         t_tokens = set(_WORD_RE.findall(item['norm']))
@@ -100,15 +117,18 @@ def verify_requirement_evidence(
         if hits > best_turn_hits:
             best_turn_hits = hits
             best_turn = item['turn']
+            best_excerpt = item['raw'][:240]
 
     overlap = len(req_tokens & corpus_tokens) / len(req_tokens)
-    match_type = 'token_grounded' if overlap >= 0.45 else 'unverified'
+    match_type = 'candidate_passage' if overlap >= 0.45 else 'unverified'
     return {
         'requirement_id': req.id,
         'code': req.code,
         'match': match_type,
+        'verified': False,
         'overlap_ratio': round(overlap, 3),
         'matched_turn': best_turn if best_turn_hits > 0 else None,
+        'excerpt': best_excerpt if best_turn_hits > 0 else None,
         'matched_tokens': sorted(req_tokens & corpus_tokens)[:10],
     }
 
@@ -174,40 +194,52 @@ def compute_clarity_breakdown(
     evidence_results: list[dict[str, Any]],
     dep_graph: dict[str, Any],
 ) -> dict[str, Any]:
-    """Explainable weighted clarity score (0..100)."""
-    reqs = project.requirements
+    """Single canonical weighted clarity score (0..100).
+
+    Never returns 100% if any requirement lacks human approval, or if conflicts,
+    unresolved blockers, open questions, or dependency cycles exist.
+    """
+    reqs = [r for r in project.requirements if (r.statement or '').strip()]
     if not reqs:
-        return {'score': 0, 'components': [], 'summary': 'No requirements extracted yet.'}
+        return {'score': 0, 'components': [], 'summary': 'No meaningful requirements extracted yet.'}
 
     total = len(reqs)
-    confirmed = sum(1 for r in reqs if r.status == 'CONFIRMED' and r.approved)
-    grounded = sum(1 for e in evidence_results if e['match'] != 'unverified')
+    human_approved = sum(1 for r in reqs if r.status == 'CONFIRMED' and r.approved is True)
+    confirmed_unapproved = sum(1 for r in reqs if r.status == 'CONFIRMED' and r.approved is not True)
+    literal_verified = sum(1 for e in evidence_results if e.get('verified') is True)
     open_conflicts = sum(1 for c in project.conflicts if not c.resolved)
-    open_blockers = sum(1 for r in reqs if r.is_blocker and not (r.status == 'CONFIRMED' and r.approved))
+    open_blockers = sum(1 for r in reqs if r.is_blocker and not (r.status == 'CONFIRMED' and r.approved is True))
     open_questions = sum(1 for q in project.questions if not q.answered)
     cycles = len(dep_graph.get('cycles', []))
 
-    confirmation_pts = round(55.0 * (confirmed / total), 1)
-    evidence_pts = round(25.0 * (grounded / total), 1)
+    # Human-approved requirements earn full confirmation weight; confirmed-but-unapproved earn partial credit
+    approval_pts = round(55.0 * ((human_approved + 0.5 * confirmed_unapproved) / total), 1)
+    evidence_pts = round(25.0 * (literal_verified / total), 1)
     hygiene_pts = 20.0
     penalties = (open_conflicts * 15.0) + (open_blockers * 8.0) + (open_questions * 3.0) + (cycles * 10.0)
     hygiene_net = round(max(0.0, hygiene_pts - penalties), 1)
 
-    total_score = int(max(0, min(100, round(confirmation_pts + evidence_pts + hygiene_net))))
+    raw_score = int(max(0, min(100, round(approval_pts + evidence_pts + hygiene_net))))
+    # Hard cap: cannot reach 100% while blockers, conflicts, or unapproved items remain
+    if open_conflicts > 0 or open_blockers > 0 or cycles > 0:
+        raw_score = min(raw_score, 84)
+    elif human_approved < total:
+        raw_score = min(raw_score, 95)
+
     return {
-        'score': total_score,
+        'score': raw_score,
         'components': [
             {
-                'name': 'Confirmed & approved coverage',
-                'points': confirmation_pts,
+                'name': 'Human-approved requirement coverage',
+                'points': approval_pts,
                 'max_points': 55,
-                'detail': f'{confirmed}/{total} requirements confirmed and approved',
+                'detail': f'{human_approved}/{total} human-approved ({confirmed_unapproved} awaiting human approval)',
             },
             {
-                'name': 'Unicode evidence grounding',
+                'name': 'Literal Unicode evidence verification',
                 'points': evidence_pts,
                 'max_points': 25,
-                'detail': f'{grounded}/{total} requirements grounded in client turns',
+                'detail': f'{literal_verified}/{total} literally verified in client turns',
             },
             {
                 'name': 'Risk & conflict hygiene',
@@ -226,27 +258,49 @@ def evaluate_readiness_gate(
     project: ProjectRecord,
     dep_graph: dict[str, Any],
 ) -> dict[str, Any]:
-    """Server-enforced Human-in-the-Loop Validation Gate."""
+    """Server-enforced Human-in-the-Loop Validation Gate with separate lifecycle booleans."""
     blockers: list[str] = []
-    if not project.requirements:
-        blockers.append('No requirements have been extracted.')
+    reqs = [r for r in project.requirements if (r.statement or '').strip()]
+    if not reqs:
+        blockers.append('No meaningful requirements have been extracted.')
     open_conflicts = [c for c in project.conflicts if not c.resolved]
     if open_conflicts:
         blockers.append(f'{len(open_conflicts)} unresolved conflict(s) must be resolved.')
     unresolved_blockers = [
-        r for r in project.requirements if r.is_blocker and not (r.status == 'CONFIRMED' and r.approved)
+        r for r in reqs if r.is_blocker and not (r.status == 'CONFIRMED' and r.approved is True)
     ]
     if unresolved_blockers:
         codes = ', '.join(r.code for r in unresolved_blockers[:5])
-        blockers.append(f'{len(unresolved_blockers)} blocking requirement(s) not yet approved ({codes}).')
+        blockers.append(f'{len(unresolved_blockers)} blocking requirement(s) not yet human-approved ({codes}).')
+    unapproved_reqs = [r for r in reqs if r.approved is not True]
+    if reqs and unapproved_reqs:
+        blockers.append(f'{len(unapproved_reqs)}/{len(reqs)} requirement(s) await explicit human approval.')
     if not dep_graph.get('is_dag', True):
         blockers.append(f"{len(dep_graph['cycles'])} circular dependency cycle(s) detected.")
 
+    open_questions = sum(1 for q in project.questions if not q.answered)
+    discovery_complete = bool(reqs) and open_questions == 0 and len(open_conflicts) == 0
+    validation_complete = len(blockers) == 0
+    brief_compiled = len(project.sections) >= 12
+    development_ready = validation_complete
+
     return {
-        'status': 'approved' if not blockers else 'blocked',
-        'ready_for_build': len(blockers) == 0,
+        'status': 'approved' if development_ready else 'blocked',
+        'ready_for_build': development_ready,
+        'discovery_complete': discovery_complete,
+        'validation_complete': validation_complete,
+        'brief_compiled': brief_compiled,
+        'development_ready': development_ready,
+        'build_verified': False,
         'blocking_reasons': blockers,
     }
+
+
+def canonical_clarity_score(project: ProjectRecord) -> int:
+    corpus = _client_corpus(project)
+    evidence = [verify_requirement_evidence(req, corpus) for req in project.requirements]
+    dep_graph = build_dependency_graph(project)
+    return int(compute_clarity_breakdown(project, evidence, dep_graph)['score'])
 
 
 def analyze_project_intelligence(

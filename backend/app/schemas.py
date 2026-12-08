@@ -20,6 +20,7 @@ class RequirementNode(BaseModel):
     status: RequirementStatus = 'CONFIRMED'
     provenance: ProvenanceType = 'Client Stated'
     source_turn: int = 1
+    source_quote: Optional[str] = None
     is_blocker: bool = False
     approved: bool = False
     depends_on: List[str] = Field(default_factory=list)
@@ -194,6 +195,7 @@ class AgentBuildRecord(BaseModel):
 class BuildFromBriefRequest(BaseModel):
     message: Optional[str] = None
     build_id: Optional[str] = None
+    mode: Literal['verified', 'prototype'] = 'verified'
 
 
 class UpdateGeneratedFileRequest(BaseModel):
@@ -216,8 +218,22 @@ class CreateBriefVersionRequest(BaseModel):
 class StartPipelineRequest(BaseModel):
     execute_in_sandbox: bool = True
     max_repair_attempts: int = Field(default=2, ge=0, le=5)
+    mode: Literal['verified', 'prototype'] = 'verified'
 
 
 class InitBuildWorkspaceRequest(BaseModel):
     linked_project_id: Optional[str] = None
     title: Optional[str] = None
+
+
+class CreateAgentTaskRequest(BaseModel):
+    project_id: Optional[str] = None
+    build_id: Optional[str] = None
+    title: str = Field(..., min_length=2, max_length=200)
+    mode: Literal['planning', 'execution'] = 'planning'
+    model_preference: str = Field(default='auto', max_length=120)
+    prompt: str = Field(default='', max_length=8000)
+
+
+class RevertWorkspaceFileRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=240)

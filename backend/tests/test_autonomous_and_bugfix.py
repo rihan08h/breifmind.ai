@@ -1,0 +1,288 @@
+"""Regression tests for:
+1. 'str' object has no attribute 'sections' bug in update_section_in_project / update_brief_section.
+2. Strict human-approval readiness gate (never auto-approves AI requirements).
+3. Explicit user approval unlocking autonomous build readiness.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import BackgroundTasks, HTTPException
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import tempfile
+from app import database
+from app import main
+from app.ai_interface import BRIEF_SECTIONS
+from app.intelligence import analyze_project_intelligence
+from app.schemas import ProjectRecord, RequirementNode
+from app.repository import save_project, update_section_in_project
+from app.tasks_and_artifacts import (
+    create_agent_task,
+    get_agent_task,
+    list_active_build_tasks,
+    recover_interrupted_build_tasks,
+    save_artifact,
+    update_agent_task_status,
+)
+
+
+class TestAutonomousAndBugfix(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_db_path = database.DB_PATH
+        database.DB_PATH = Path(self._tmpdir.name) / 'test_briefmind.db'
+        database.init_db()
+        self.db = database.get_connection()
+
+    def tearDown(self) -> None:
+        self.db.close()
+        database.DB_PATH = self._orig_db_path
+        self._tmpdir.cleanup()
+
+    def _create_sample_project(self, pid: str = 'proj-test-sections') -> ProjectRecord:
+        proj = ProjectRecord(
+            id=pid,
+            title='Expense Tracker',
+            domain='Finance',
+            stage='VALIDATION',
+            clarity_score=75,
+            original_prompt='Build a personal expense tracker with monthly budgets and CSV export.',
+            discovery_summary='Personal expense tracker with monthly budgets and CSV export.',
+            requirements=[
+                RequirementNode(
+                    id='req-1',
+                    code='REQ-01',
+                    category='Functional',
+                    statement='Users can log daily expenses with category and amount.',
+                    status='CONFIRMED',
+                    approved=False,
+                    provenance='Client Stated',
+                    is_blocker=False,
+                ),
+                RequirementNode(
+                    id='req-2',
+                    code='REQ-02',
+                    category='Functional',
+                    statement='Users can export monthly expenses to CSV.',
+                    status='CONFIRMED',
+                    approved=False,
+                    provenance='Client Stated',
+                    is_blocker=False,
+                ),
+            ],
+            questions=[],
+            conflicts=[],
+            sections=[],
+            created_at='2026-01-01T00:00:00Z',
+            updated_at='2026-01-01T00:00:00Z',
+        )
+        return save_project(self.db, proj)
+
+    def test_update_section_in_project_accepts_str_project_id(self) -> None:
+        proj = self._create_sample_project()
+        # Previously raised: AttributeError: 'str' object has no attribute 'sections'
+        updated = update_section_in_project(
+            self.db,
+            proj.id,
+            'overview',
+            '## Overview\nPersonal expense tracker.',
+            section_definitions=BRIEF_SECTIONS,
+        )
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertEqual(len(updated.sections), 1)
+        self.assertEqual(updated.sections[0].key, 'overview')
+        self.assertIn('Personal expense tracker', updated.sections[0].content)
+
+    def test_readiness_gate_blocks_until_explicit_human_approval(self) -> None:
+        proj = self._create_sample_project('proj-test-gate')
+        intel_before = analyze_project_intelligence(proj, db=self.db)
+        self.assertFalse(intel_before['validation_gate']['development_ready'])
+        self.assertTrue(len(intel_before['validation_gate']['blocking_reasons']) > 0)
+
+        # Explicitly approve requirements
+        for r in proj.requirements:
+            r.approved = True
+        saved = save_project(self.db, proj)
+        intel_after = analyze_project_intelligence(saved, db=self.db)
+        self.assertTrue(intel_after['validation_gate']['development_ready'])
+        self.assertEqual(intel_after['validation_gate']['blocking_reasons'], [])
+
+    def test_autonomous_task_and_artifact_lifecycle_signatures(self) -> None:
+        proj = self._create_sample_project('proj-test-task-sig')
+        task = create_agent_task(
+            self.db,
+            project_id=proj.id,
+            build_id=None,
+            title=f'Build {proj.title}',
+            mode='execution',
+            prompt='Implement verified spec',
+        )
+        artifact = save_artifact(
+            self.db,
+            project_id=proj.id,
+            task_id=task['id'],
+            kind='implementation_plan',
+            title=f'Implementation Plan — {proj.title}',
+            content={'markdown': '# Plan'},
+        )
+        updated = update_agent_task_status(
+            self.db,
+            task['id'],
+            status='COMPLETED',
+            plan_artifact_id=artifact['id'],
+            build_id='build-test123',
+            message='Autonomous build completed',
+            result={'build': {'id': 'build-test123', 'files': ['index.html']}},
+        )
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertEqual(updated['status'], 'COMPLETED')
+        self.assertEqual(updated['plan_artifact_id'], artifact['id'])
+        self.assertEqual(
+            updated['result'],
+            {'build': {'id': 'build-test123', 'files': ['index.html']}},
+        )
+
+    def test_interrupted_build_recovery_preserves_task_and_releases_build_guard(self) -> None:
+        project = self._create_sample_project('proj-test-recovery')
+        task = create_agent_task(
+            self.db,
+            project_id=project.id,
+            build_id='build-recovery-test',
+            title=f'Build {project.title}',
+            mode='execution',
+            prompt='Build the project',
+        )
+        completed_task = create_agent_task(
+            self.db,
+            project_id=project.id,
+            build_id='build-recovery-completed',
+            title=f'Build {project.title}',
+            mode='execution',
+            prompt='Build the project',
+        )
+        update_agent_task_status(self.db, completed_task['id'], status='COMPLETED')
+
+        recovered = recover_interrupted_build_tasks(self.db)
+
+        self.assertEqual(recovered, 1)
+        updated = get_agent_task(self.db, task['id'])
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        self.assertEqual(updated['status'], 'FAILED')
+        self.assertIn('backend restarted', updated['error'])
+        completed = get_agent_task(self.db, completed_task['id'])
+        self.assertIsNotNone(completed)
+        assert completed is not None
+        self.assertEqual(completed['status'], 'COMPLETED')
+        self.assertEqual(list_active_build_tasks(self.db), [])
+
+    def test_autonomous_build_is_queued_before_agent_work_starts(self) -> None:
+        project = self._create_sample_project('proj-test-async-build')
+        for requirement in project.requirements:
+            requirement.approved = True
+        save_project(self.db, project)
+
+        background_tasks = BackgroundTasks()
+        with patch(
+            'app.main.analyze_project_intelligence',
+            return_value={
+                'validation_gate': {
+                    'development_ready': True,
+                    'blocking_reasons': [],
+                }
+            },
+        ):
+            response = asyncio.run(
+                main.api_autonomous_build(
+                    project.id,
+                    main.AutonomousBuildRequest(build_id='build-async-test'),
+                    background_tasks,
+                    self.db,
+                )
+            )
+
+        self.assertEqual(response['status'], 'PLANNING')
+        self.assertEqual(len(background_tasks.tasks), 1)
+        task = get_agent_task(self.db, response['task_id'])
+        self.assertIsNotNone(task)
+        assert task is not None
+        self.assertEqual(task['status'], 'PLANNING')
+
+        duplicate_background_tasks = BackgroundTasks()
+        with patch(
+            'app.main.analyze_project_intelligence',
+            return_value={
+                'validation_gate': {
+                    'development_ready': True,
+                    'blocking_reasons': [],
+                }
+            },
+        ):
+            duplicate_response = asyncio.run(
+                main.api_autonomous_build(
+                    project.id,
+                    main.AutonomousBuildRequest(build_id='build-async-test'),
+                    duplicate_background_tasks,
+                    self.db,
+                )
+            )
+
+        self.assertTrue(duplicate_response['reused'])
+        self.assertEqual(duplicate_response['task_id'], response['task_id'])
+        self.assertEqual(len(duplicate_background_tasks.tasks), 0)
+
+    def test_autonomous_build_blocks_a_different_project_while_one_is_active(self) -> None:
+        running_project = self._create_sample_project('proj-test-running-build')
+        waiting_project = self._create_sample_project('proj-test-waiting-build')
+        waiting_project.title = 'Todo App'
+        for requirement in waiting_project.requirements:
+            requirement.approved = True
+        save_project(self.db, waiting_project)
+
+        create_agent_task(
+            self.db,
+            project_id=running_project.id,
+            build_id='build-running-test',
+            title=f'Build {running_project.title}',
+            mode='execution',
+            prompt='Build the running project',
+        )
+        background_tasks = BackgroundTasks()
+        with patch(
+            'app.main.analyze_project_intelligence',
+            return_value={
+                'validation_gate': {
+                    'development_ready': True,
+                    'blocking_reasons': [],
+                }
+            },
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(
+                    main.api_autonomous_build(
+                        waiting_project.id,
+                        main.AutonomousBuildRequest(build_id='build-waiting-test'),
+                        background_tasks,
+                        self.db,
+                    )
+                )
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertIn('Expense Tracker', raised.exception.detail['message'])
+        self.assertEqual(len(background_tasks.tasks), 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

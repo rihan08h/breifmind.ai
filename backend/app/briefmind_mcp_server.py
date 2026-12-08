@@ -181,7 +181,8 @@ if MCP_MODE == 'readwrite':
                 category=category,
                 rationale=rationale,
                 status=valid_status,  # type: ignore[arg-type]
-                approved=approved,
+                approved=False,
+                allow_human_approval=False,
             )
             if not updated:
                 return {'error': f'Requirement "{req_id}" not found.'}

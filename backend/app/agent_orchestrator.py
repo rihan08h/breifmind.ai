@@ -257,7 +257,7 @@ async def _run_openai_compat_mcp_agent(
         client = AsyncOpenAI(
             api_key=prov.resolve_api_key(),
             base_url=prov.resolve_base_url(),
-            timeout=60.0,
+            timeout=35.0,
             max_retries=0,
         )
         msgs: list[dict[str, Any]] = [{'role': 'system', 'content': system_instruction}]
@@ -385,17 +385,22 @@ async def run_langgraph_direct_agent(
     initial_count = len(messages)
 
     last_error: Exception | None = None
-    for model_name in candidate_models(preferred_model, auto_discover=True):
+    models = candidate_models(preferred_model, auto_discover=True)
+    # Prioritize fast, non-stalling flash-lite first so interactive builds complete in seconds
+    if 'gemini-3.5-flash-lite' in models:
+        models = ['gemini-3.5-flash-lite'] + [m for m in models if m != 'gemini-3.5-flash-lite']
+    models = models[:3]
+    for model_name in models:
         print(f'[BriefMind Agent] Invoking model {model_name} with {len(all_tools)} tools', file=sys.stderr)
         try:
-            llm = create_chat_model(model_name, temperature=temperature)
+            llm = create_chat_model(model_name, temperature=temperature, timeout=35)
             agent = create_react_agent(llm, all_tools)
             result = await asyncio.wait_for(
                 agent.ainvoke(
                     {'messages': messages},
                     config={'recursion_limit': recursion_limit},
                 ),
-                timeout=65.0,
+                timeout=38.0,
             )
             answer, tool_trace = _extract_answer_and_trace(
                 result.get('messages', []),

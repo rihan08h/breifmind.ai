@@ -16,6 +16,7 @@ DEFAULT_MODEL = 'gemini-3.5-flash-lite'
 MODEL_DISCOVERY_TTL_SECONDS = 600
 FAILED_MODEL_COOLDOWN_SECONDS = 600
 MAX_DISCOVERED_FALLBACKS = 8
+MAX_STRUCTURED_MODEL_CANDIDATES = 3
 _ACTIVE_MODEL: str | None = None
 _FAILED_MODELS: dict[str, float] = {}
 _DISCOVERY_CACHE: dict[str, Any] = {'checked_at': 0.0, 'models': []}
@@ -230,6 +231,13 @@ def generate_structured_with_fallback(
 
     client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=25_000))
     models = candidate_models(auto_discover=True)
+    if models:
+        models = [
+            models[0],
+            *sorted(models[1:], key=_model_priority)[
+                : MAX_STRUCTURED_MODEL_CANDIDATES - 1
+            ],
+        ]
     last_error: Exception | None = None
 
     for model_name in models:

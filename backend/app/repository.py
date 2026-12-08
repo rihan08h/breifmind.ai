@@ -96,15 +96,10 @@ def delete_project(db: sqlite3.Connection, project_id: str) -> bool:
 
 
 def compute_clarity_score(project: ProjectRecord) -> int:
-    """Deterministic score helper based on requirement coverage and unresolved conflicts."""
-    total = len(project.requirements)
-    if total == 0:
-        return 0
-    confirmed = sum(1 for r in project.requirements if r.status == 'CONFIRMED')
-    unresolved_conflicts = sum(1 for c in project.conflicts if not c.resolved)
-    base_pct = round((confirmed / total) * 100)
-    penalty = unresolved_conflicts * 15
-    return max(5, min(100, base_pct - penalty))
+    """Delegate to the single canonical clarity engine in app.intelligence."""
+    from .intelligence import canonical_clarity_score
+
+    return canonical_clarity_score(project)
 
 
 # ── Shared Domain Mutation Helpers (used by REST API and MCP Server) ─────────
@@ -139,7 +134,7 @@ def add_requirement_to_project(
         provenance=resolved_provenance,  # type: ignore[arg-type]
         source_turn=project.turn_count,
         is_blocker=is_blocker,
-        approved=status == 'CONFIRMED',
+        approved=False,
     )
     project.requirements.append(new_node)
     project.clarity_score = compute_clarity_score(project)
@@ -149,7 +144,7 @@ def add_requirement_to_project(
 
 def update_requirement_in_project(
     db: sqlite3.Connection,
-    project: ProjectRecord,
+    project: ProjectRecord | str,
     req_id: str,
     *,
     statement: Optional[str] = None,
@@ -157,13 +152,26 @@ def update_requirement_in_project(
     rationale: Optional[str] = None,
     status: Optional[RequirementStatus] = None,
     approved: Optional[bool] = None,
+    allow_human_approval: bool = False,
 ) -> Optional[ProjectRecord]:
+    if isinstance(project, str):
+        loaded = get_project(db, project)
+        if not loaded:
+            return None
+        project = loaded
+
     target = next((r for r in project.requirements if r.id == req_id), None)
     if not target:
         return None
 
+    statement_changed = False
     if statement is not None:
-        target.statement = statement.strip()
+        cleaned = statement.strip()
+        if cleaned != target.statement:
+            target.statement = cleaned
+            statement_changed = True
+            # Editing requirement meaning always invalidates prior human approval
+            target.approved = False
     if category is not None:
         target.category = category.strip()
     if rationale is not None:
@@ -172,14 +180,17 @@ def update_requirement_in_project(
         target.status = status
         if status == 'CONFIRMED':
             target.is_blocker = False
-            target.approved = True
-        elif status in ('MISSING', 'CONFLICT'):
+        elif status in ('MISSING', 'CONFLICT', 'UNVERIFIED'):
             target.approved = False
     if approved is not None:
-        target.approved = approved
-        if approved and target.status in ('UNVERIFIED', 'MISSING'):
-            target.status = 'CONFIRMED'
-            target.is_blocker = False
+        if approved is True and not allow_human_approval:
+            # Non-review endpoints and MCP tools cannot grant human approval
+            pass
+        elif not statement_changed or allow_human_approval:
+            target.approved = approved
+            if approved and target.status in ('UNVERIFIED', 'MISSING'):
+                target.status = 'CONFIRMED'
+                target.is_blocker = False
 
     project.clarity_score = compute_clarity_score(project)
     project.updated_at = now_iso()
@@ -228,7 +239,7 @@ def resolve_conflict_in_project(
     for req in project.requirements:
         if req.id in (conflict.node_a_id, conflict.node_b_id) and req.status == 'CONFLICT':
             req.status = 'CONFIRMED'
-            req.approved = True
+            req.approved = False
             req.is_blocker = False
             if keep_statement:
                 req.statement = keep_statement
@@ -240,12 +251,17 @@ def resolve_conflict_in_project(
 
 def update_section_in_project(
     db: sqlite3.Connection,
-    project: ProjectRecord,
+    project: ProjectRecord | str,
     section_key: str,
     content: str,
     *,
     section_definitions: Optional[tuple[tuple[str, str], ...]] = None,
 ) -> Optional[ProjectRecord]:
+    if isinstance(project, str):
+        loaded = get_project(db, project)
+        if not loaded:
+            return None
+        project = loaded
     target = next((s for s in project.sections if s.key == section_key), None)
     if not target and section_definitions:
         for number, (key, title) in enumerate(section_definitions, start=1):
