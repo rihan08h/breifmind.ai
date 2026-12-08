@@ -1,6 +1,8 @@
 import axios from 'axios';
 
 export const DEFAULT_BACKEND_URL = 'http://localhost:8000';
+let accessToken = null;
+let refreshRequest = null;
 
 export function getBackendBaseUrl() {
   return (
@@ -12,6 +14,7 @@ export function getBackendBaseUrl() {
 
 export const apiClient = axios.create({
   timeout: 15000,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -19,23 +22,67 @@ export const apiClient = axios.create({
 
 apiClient.interceptors.request.use((config) => {
   config.baseURL = getBackendBaseUrl();
-  const token = localStorage.getItem('briefmind_access_token');
-  if (token) {
+  if (accessToken) {
     config.headers = config.headers || {};
-    config.headers.Authorization = `Bearer ${token}`;
+    config.headers.Authorization = `Bearer ${accessToken}`;
   }
   return config;
 });
 
-export function setAuthTokens(accessToken, refreshToken) {
-  if (accessToken) localStorage.setItem('briefmind_access_token', accessToken);
-  else localStorage.removeItem('briefmind_access_token');
-  if (refreshToken) localStorage.setItem('briefmind_refresh_token', refreshToken);
-  else localStorage.removeItem('briefmind_refresh_token');
+apiClient.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const original = error.config;
+    const endpoint = original?.url || '';
+    if (
+      error.response?.status !== 401 ||
+      !original ||
+      original._authRetry ||
+      endpoint.includes('/api/auth/login') ||
+      endpoint.includes('/api/auth/register') ||
+      endpoint.includes('/api/auth/refresh') ||
+      endpoint.includes('/api/auth/logout')
+    ) {
+      throw error;
+    }
+
+    original._authRetry = true;
+    try {
+      if (!refreshRequest) {
+        refreshRequest = apiClient
+          .post('/api/auth/refresh', null, { _skipAuthRefresh: true })
+          .then((response) => {
+            setAuthTokens(response.data.access_token);
+            return response.data.access_token;
+          })
+          .finally(() => {
+            refreshRequest = null;
+          });
+      }
+      const refreshedAccessToken = await refreshRequest;
+      original.headers = original.headers || {};
+      original.headers.Authorization = `Bearer ${refreshedAccessToken}`;
+      return apiClient(original);
+    } catch (refreshError) {
+      setAuthTokens(null);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('briefmind-session-expired'));
+      }
+      throw refreshError;
+    }
+  }
+);
+
+export function setAuthTokens(nextAccessToken) {
+  accessToken = nextAccessToken || null;
 }
 
-export async function registerUserRemote({ email, name, password, role = 'pm' }) {
-  const res = await apiClient.post('/api/auth/register', { email, name, password, role });
+export function getAccessToken() {
+  return accessToken;
+}
+
+export async function registerUserRemote({ email, name, password }) {
+  const res = await apiClient.post('/api/auth/register', { email, name, password });
   return res.data;
 }
 
@@ -46,6 +93,24 @@ export async function loginUserRemote({ email, password }) {
 
 export async function fetchCurrentUserRemote() {
   const res = await apiClient.get('/api/auth/me');
+  return res.data;
+}
+
+export async function fetchAuthConfigRemote() {
+  const res = await apiClient.get('/api/auth/config');
+  return res.data;
+}
+
+export async function restoreAuthSessionRemote() {
+  const res = await apiClient.post('/api/auth/refresh', null, {
+    _skipAuthRefresh: true,
+  });
+  setAuthTokens(res.data.access_token);
+  return res.data.user;
+}
+
+export async function logoutUserRemote() {
+  const res = await apiClient.post('/api/auth/logout');
   return res.data;
 }
 
@@ -463,11 +528,18 @@ export async function issueBuildPreviewAccessRemote(buildId) {
   return res.data;
 }
 
-export function getBuildTerminalWsUrl(buildId) {
+export async function createBuildTerminalAccessRemote(buildId) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/terminal/access`,
+    {}
+  );
+  return res.data;
+}
+
+export function getBuildTerminalWsUrl(buildId, ticket) {
   const httpBase = getBackendBaseUrl();
   const wsBase = httpBase.replace(/^http/, 'ws');
-  const token = localStorage.getItem('briefmind_access_token');
-  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+  const qs = ticket ? `?ticket=${encodeURIComponent(ticket)}` : '';
   return `${wsBase}/api/agent/builds/${encodeURIComponent(buildId)}/terminal${qs}`;
 }
 

@@ -9,7 +9,7 @@ import {
   deleteProjectRemote,
   discoverProjectPromptRemote,
   fetchAgentStatus,
-  fetchCurrentUserRemote,
+  fetchAuthConfigRemote,
   fetchProjectAgentMessages,
   fetchProjectById,
   fetchProjectIntelligenceRemote,
@@ -19,6 +19,8 @@ import {
   getBackendBaseUrl,
   loginUserRemote,
   registerUserRemote,
+  restoreAuthSessionRemote,
+  logoutUserRemote,
   resolveConflictRemote,
   reviewRequirementRemote,
   runProjectAgentRemote,
@@ -67,6 +69,7 @@ export const useAppStore = create(
       suggestedActionsByProject: {},
       intelligenceByProject: {},
       currentUser: null,
+      authRequired: true,
       agentStatus: null,
       capabilities: null,
       backendStatus: 'unknown',
@@ -104,38 +107,71 @@ export const useAppStore = create(
         }),
 
       loadCurrentUser: async () => {
-        if (!localStorage.getItem('briefmind_access_token')) {
-          set({ currentUser: null });
-          return null;
-        }
         try {
-          const user = await fetchCurrentUserRemote();
+          const user = await restoreAuthSessionRemote();
           set({ currentUser: user });
           return user;
         } catch {
-          setAuthTokens(null, null);
+          setAuthTokens(null);
           set({ currentUser: null });
           return null;
         }
       },
 
+      loadAuthConfig: async () => {
+        try {
+          const config = await fetchAuthConfigRemote();
+          set({ authRequired: config.auth_required === true });
+          return config.auth_required === true;
+        } catch (error) {
+          throwBackendError(error, set);
+        }
+      },
+
       loginUser: async (credentials) => {
         const res = await loginUserRemote(credentials);
-        setAuthTokens(res.access_token, res.refresh_token);
+        setAuthTokens(res.access_token);
         set({ currentUser: res.user });
         return res.user;
       },
 
       registerUser: async (payload) => {
         const res = await registerUserRemote(payload);
-        setAuthTokens(res.access_token, res.refresh_token);
+        setAuthTokens(res.access_token);
         set({ currentUser: res.user });
         return res.user;
       },
 
-      logoutUser: () => {
-        setAuthTokens(null, null);
-        set({ currentUser: null });
+      logoutUser: async () => {
+        let logoutError = '';
+        try {
+          await logoutUserRemote();
+        } catch (error) {
+          logoutError = `Could not revoke the server session: ${getErrorMessage(error)}`;
+        } finally {
+          setAuthTokens(null);
+          set({
+            currentUser: null,
+            projects: [],
+            activeProjectId: null,
+            agentMessagesByProject: {},
+            suggestedActionsByProject: {},
+            intelligenceByProject: {},
+            backendError: logoutError,
+          });
+        }
+      },
+
+      expireAuthSession: () => {
+        setAuthTokens(null);
+        set({
+          currentUser: null,
+          projects: [],
+          activeProjectId: null,
+          agentMessagesByProject: {},
+          suggestedActionsByProject: {},
+          intelligenceByProject: {},
+        });
       },
 
       loadProjectIntelligence: async (projectId) => {
