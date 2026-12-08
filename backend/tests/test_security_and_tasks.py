@@ -6,7 +6,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from unittest.mock import AsyncMock, Mock, patch
+
+from fastapi import HTTPException
 
 from app import coding_agent, database
 from app.intelligence import (
@@ -45,6 +48,25 @@ from app.tasks_and_artifacts import (
 
 
 class SecurityApprovalAndTasksTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.test_environment = patch.dict(
+            os.environ,
+            {
+                'BRIEFMIND_DB_PATH': str(Path(self.tmp.name) / 'security-tests.sqlite'),
+                'AUTH_REQUIRED': 'false',
+                'JWT_SECRET_KEY': 'unit-test-secret-that-is-never-used-in-production',
+                'ENVIRONMENT': 'development',
+            },
+            clear=False,
+        )
+        self.test_environment.start()
+        database.init_db()
+
+    def tearDown(self):
+        self.test_environment.stop()
+        self.tmp.cleanup()
+
     def test_preview_stop_does_not_deadlock_when_process_is_missing(self):
         process_supervisor = SandboxProcessSupervisor()
         completed = threading.Event()
@@ -339,6 +361,30 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
             self.assertTrue(iso['terminal_available'])
             self.assertTrue(iso['preview_available'])
 
+    def test_production_preview_requires_isolated_domain_routing(self):
+        with (
+            patch('app.sandbox_runtime._docker_daemon_ready', return_value=False),
+            patch.dict(
+                os.environ,
+                {
+                    'ENVIRONMENT': 'production',
+                    'E2B_API_KEY': 'test-key',
+                    'PREVIEW_BASE_DOMAIN': '',
+                    'ALLOW_UNSAFE_LOCAL_DEV_RUNTIME': 'false',
+                },
+                clear=False,
+            ),
+        ):
+            iso = runtime_isolation_status()
+            self.assertTrue(iso['terminal_available'])
+            self.assertTrue(iso['preview_runtime_available'])
+            self.assertFalse(iso['preview_origin_isolated'])
+            self.assertFalse(iso['preview_available'])
+            self.assertIn('routing and TLS', iso['preview_public_block_reason'])
+
+            with self.assertRaisesRegex(RuntimeError, 'Public previews are disabled'):
+                SandboxProcessSupervisor().start('build-production-preview-blocked')
+
     def test_terminal_uses_e2b_when_configured(self):
         class FakeWebSocket:
             query_params = {}
@@ -397,6 +443,7 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
     def test_e2b_preview_runs_in_remote_sandbox_and_uses_remote_target(self):
         sandbox = Mock()
         sandbox.get_host.return_value = '8000-example.e2b.app'
+        sandbox.traffic_access_token = 'test-access-token'
         create_sandbox = Mock(return_value=sandbox)
 
         class FakeSandbox:
@@ -416,10 +463,15 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
                     },
                 ),
                 patch('app.sandbox_runtime.AgentWorkspace', return_value=Mock(root=root)),
+                patch('app.sandbox_runtime.build_opener') as preview_opener,
             ):
+                preview_opener.return_value.open.return_value.__enter__.return_value.status = 200
                 status = process_supervisor.start('build-e2b-preview-test')
                 self.assertEqual(status['mode'], 'e2b_static-http')
                 self.assertTrue(status['running'])
+                self.assertTrue(status['workspace_synced'])
+                self.assertTrue(status['preview_healthy'])
+                self.assertEqual(status['preview_health_status'], 200)
                 create_sandbox.assert_called_once_with(
                     timeout=3600,
                     metadata={'build_id': 'build-e2b-preview-test', 'purpose': 'preview'},
@@ -450,6 +502,42 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
                 )
                 process_supervisor.stop('build-e2b-preview-test')
                 sandbox.kill.assert_called_once_with()
+
+    def test_e2b_preview_is_stopped_when_http_health_check_fails(self):
+        sandbox = Mock()
+        sandbox.get_host.return_value = '8000-example.e2b.app'
+        sandbox.traffic_access_token = 'test-access-token'
+
+        class FakeSandbox:
+            create = Mock(return_value=sandbox)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'index.html').write_text('<html></html>', encoding='utf-8')
+            process_supervisor = SandboxProcessSupervisor()
+            with (
+                patch.dict('sys.modules', {'e2b': SimpleNamespace(Sandbox=FakeSandbox)}),
+                patch(
+                    'app.sandbox_runtime.runtime_isolation_status',
+                    return_value={'preview_available': True, 'e2b_configured': True},
+                ),
+                patch('app.sandbox_runtime.AgentWorkspace', return_value=Mock(root=root)),
+                patch('app.sandbox_runtime.build_opener') as preview_opener,
+                patch('app.sandbox_runtime.time.monotonic', side_effect=[0.0, 0.0, 91.0]),
+                patch('app.sandbox_runtime.time.sleep'),
+            ):
+                preview_opener.return_value.open.side_effect = HTTPError(
+                    'https://preview.invalid/',
+                    503,
+                    'unavailable',
+                    {},
+                    None,
+                )
+                with self.assertRaisesRegex(RuntimeError, 'Preview health verification failed'):
+                    process_supervisor.start('build-e2b-unhealthy-test')
+
+        sandbox.kill.assert_called_once_with()
+        self.assertFalse(process_supervisor.status('build-e2b-unhealthy-test')['running'])
 
     def test_build_owner_persists_without_being_exposed_in_api_payload(self):
         with TemporaryDirectory() as tmp:
@@ -604,6 +692,11 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
                 'get_preview_headers',
                 return_value={'e2b-traffic-access-token': 'scoped-test-token'},
             ),
+            patch.object(
+                main,
+                'runtime_isolation_status',
+                return_value={'preview_available': True},
+            ),
             patch('app.main.httpx.AsyncClient', return_value=client) as client_factory,
         ):
             response = asyncio.run(main.api_build_preview_proxy('build-owned', request))
@@ -614,6 +707,38 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
             client.request.call_args.kwargs['headers'],
             {'e2b-traffic-access-token': 'scoped-test-token'},
         )
+
+    def test_production_preview_proxy_is_blocked(self):
+        from app import main
+        from starlette.requests import Request
+
+        request = Request({
+            'type': 'http',
+            'method': 'GET',
+            'path': '/api/agent/builds/build-owned/preview/',
+            'query_string': b'',
+            'headers': [],
+            'server': ('test', 443),
+            'client': ('127.0.0.1', 12345),
+            'scheme': 'https',
+            'http_version': '1.1',
+        })
+        with (
+            patch.object(
+                main,
+                'runtime_isolation_status',
+                return_value={
+                    'preview_available': False,
+                    'preview_public_block_reason': 'Public previews are disabled in production.',
+                },
+            ),
+            patch.object(main.supervisor, 'get_preview_target') as get_preview_target,
+        ):
+            with self.assertRaises(HTTPException) as blocked:
+                asyncio.run(main.api_build_preview_proxy('build-owned', request))
+
+        self.assertEqual(blocked.exception.status_code, 503)
+        get_preview_target.assert_not_called()
 
     def test_persistent_agent_tasks_artifacts_and_workspace_diffs(self):
         with TemporaryDirectory() as tmp:
@@ -654,7 +779,7 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
                     self.assertEqual(len(list_artifacts(db, 'proj-1')), 1)
 
                     # Real workspace snapshot -> modify -> unified diff -> revert
-                    ws = coding_agent.AgentWorkspace('build-diff1')
+                    ws = coding_agent.AgentWorkspace('build-diff1', persist=True)
                     ws.write_file('index.html', '<h1>v1</h1>\n')
                     capture_workspace_snapshot(db, 'build-diff1', label='base')
                     ws.write_file('index.html', '<h1>v2</h1>\n')

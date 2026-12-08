@@ -11,7 +11,8 @@ import sqlite3
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from fastapi import BackgroundTasks, HTTPException
 
@@ -24,7 +25,7 @@ from app import database
 from app import main
 from app.ai_interface import BRIEF_SECTIONS
 from app.intelligence import analyze_project_intelligence
-from app.schemas import ProjectRecord, RequirementNode
+from app.schemas import BriefSection, ProjectRecord, RequirementNode
 from app.repository import save_project, update_section_in_project
 from app.tasks_and_artifacts import (
     create_agent_task,
@@ -282,6 +283,170 @@ class TestAutonomousAndBugfix(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 409)
         self.assertIn('Expense Tracker', raised.exception.detail['message'])
         self.assertEqual(len(background_tasks.tasks), 0)
+
+    def _queue_autonomous_task(self, project_id: str):
+        project = self._create_sample_project(project_id)
+        project.sections = [
+            BriefSection(
+                number=index,
+                key=f'section-{index}',
+                title=f'Section {index}',
+                content='Verified project details.',
+            )
+            for index in range(1, 13)
+        ]
+        save_project(self.db, project)
+        task = create_agent_task(
+            self.db,
+            project_id=project.id,
+            build_id='build-autonomous-ready-test',
+            title=f'Build {project.title}',
+            mode='execution',
+            prompt='Build the approved project',
+        )
+        artifact = save_artifact(
+            self.db,
+            project_id=project.id,
+            task_id=task['id'],
+            kind='implementation_plan',
+            title='Implementation Plan',
+            content={'markdown': '# Plan'},
+        )
+        return project, task, artifact
+
+    def test_autonomous_build_fails_if_preview_http_health_is_not_verified(self) -> None:
+        project, task, artifact = self._queue_autonomous_task('proj-preview-failed')
+
+        class Workspace:
+            root = Path('.')
+
+            def __init__(self, _build_id, *, persist=False):
+                pass
+
+            def list_files(self):
+                return ['index.html']
+
+            def sync_to_database(self, *, replace=False):
+                return None
+
+            def write_file(self, *_args):
+                return {'written': 'docs/brief.md'}
+
+        with (
+            patch(
+                'app.main.answer_with_agent_async',
+                new_callable=AsyncMock,
+                return_value={
+                    'build_id': 'build-autonomous-ready-test',
+                    'answer': 'Generated application.',
+                    'files': ['index.html'],
+                    'tool_trace': [],
+                    'model_used': 'nvidia:nvidia-test-model',
+                },
+            ),
+            patch('app.main.AgentWorkspace', Workspace),
+            patch(
+                'app.main._persist_agent_build',
+                return_value=SimpleNamespace(
+                    id='build-autonomous-ready-test',
+                    files=['index.html'],
+                ),
+            ),
+            patch('app.main.capture_workspace_snapshot'),
+            patch(
+                'app.main.supervisor.restart',
+                return_value={
+                    'running': True,
+                    'workspace_synced': True,
+                    'preview_healthy': False,
+                    'preview_health_status': None,
+                },
+            ),
+        ):
+            asyncio.run(
+                main._run_autonomous_build_task(
+                    project.id,
+                    task['id'],
+                    'build-autonomous-ready-test',
+                    None,
+                    True,
+                    {'id': artifact['id']},
+                    '# Plan',
+                )
+            )
+
+        failed = get_agent_task(self.db, task['id'])
+        self.assertIsNotNone(failed)
+        self.assertEqual(failed['status'], 'FAILED')
+        self.assertIn('preview verification failed', failed['error'].lower())
+
+    def test_autonomous_build_marks_ready_only_after_verified_preview(self) -> None:
+        project, task, artifact = self._queue_autonomous_task('proj-preview-ready')
+
+        class Workspace:
+            root = Path('.')
+
+            def __init__(self, _build_id, *, persist=False):
+                pass
+
+            def list_files(self):
+                return ['index.html']
+
+            def sync_to_database(self, *, replace=False):
+                return None
+
+            def write_file(self, *_args):
+                return {'written': 'docs/brief.md'}
+
+        with (
+            patch(
+                'app.main.answer_with_agent_async',
+                new_callable=AsyncMock,
+                return_value={
+                    'build_id': 'build-autonomous-ready-test',
+                    'answer': 'Generated application.',
+                    'files': ['index.html'],
+                    'tool_trace': [],
+                    'model_used': 'nvidia:nvidia-test-model',
+                },
+            ),
+            patch('app.main.AgentWorkspace', Workspace),
+            patch(
+                'app.main._persist_agent_build',
+                return_value=SimpleNamespace(
+                    id='build-autonomous-ready-test',
+                    files=['index.html'],
+                ),
+            ),
+            patch('app.main.capture_workspace_snapshot'),
+            patch(
+                'app.main.supervisor.restart',
+                return_value={
+                    'running': True,
+                    'workspace_synced': True,
+                    'preview_healthy': True,
+                    'preview_health_status': 200,
+                    'port': 5173,
+                },
+            ),
+        ):
+            asyncio.run(
+                main._run_autonomous_build_task(
+                    project.id,
+                    task['id'],
+                    'build-autonomous-ready-test',
+                    None,
+                    True,
+                    {'id': artifact['id']},
+                    '# Plan',
+                )
+            )
+
+        completed = get_agent_task(self.db, task['id'])
+        self.assertIsNotNone(completed)
+        self.assertEqual(completed['status'], 'COMPLETED')
+        self.assertTrue(completed['result']['workspace_sync']['complete'])
+        self.assertTrue(completed['result']['application_ready'])
 
 
 if __name__ == '__main__':

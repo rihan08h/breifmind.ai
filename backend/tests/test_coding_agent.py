@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -18,15 +19,19 @@ from app import coding_agent  # noqa: E402
 class CodingAgentTests(unittest.TestCase):
     def test_agent_writes_only_project_files_and_exports_zip(self):
         with TemporaryDirectory() as temp_dir:
-            async def fake_agent(_llm, workspace, _message, _history):
+            async def fake_agent(workspace, _message, _history):
                 workspace.write_file('index.html', '<main>Generated app</main>')
                 workspace.write_file('README.md', '# Generated app')
                 return 'Created the app and README.'
 
             with (
                 patch.object(coding_agent, 'PROJECTS_ROOT', Path(temp_dir)),
-                patch.object(coding_agent, '_get_llm', return_value=object()),
                 patch.object(coding_agent, '_invoke_agent', side_effect=fake_agent),
+                patch.dict(
+                    os.environ,
+                    {'BRIEFMIND_DB_PATH': str(Path(temp_dir) / 'agent-workspace.sqlite')},
+                    clear=False,
+                ),
             ):
                 result = coding_agent.answer_with_agent(
                     message='Create a simple web app.',
@@ -58,6 +63,48 @@ class CodingAgentTests(unittest.TestCase):
             with patch.object(coding_agent, 'PROJECTS_ROOT', Path(temp_dir)):
                 with self.assertRaises(coding_agent.CodeAgentError):
                     coding_agent.AgentWorkspace('../outside')
+
+    def test_persisted_workspace_restores_files_after_local_directory_is_lost(self):
+        from app import database
+
+        with TemporaryDirectory() as temp_dir:
+            db_path = str(Path(temp_dir) / 'workspace.sqlite')
+            first_root = Path(temp_dir) / 'first'
+            replacement_root = Path(temp_dir) / 'replacement'
+            with patch.dict(os.environ, {'BRIEFMIND_DB_PATH': db_path}, clear=False):
+                database.init_db()
+                with patch.object(coding_agent, 'PROJECTS_ROOT', first_root):
+                    workspace = coding_agent.AgentWorkspace('build-durable', persist=True)
+                    source = 'console.log("durable");'
+                    self.assertEqual(
+                        workspace.write_file('src/app.js', source),
+                        {'written': 'src/app.js', 'bytes': len(source.encode('utf-8'))},
+                    )
+                    self.assertEqual(workspace.write_file('assets/logo.bin', 'binary'), {
+                        'written': 'assets/logo.bin',
+                        'bytes': 6,
+                    })
+                with patch.object(coding_agent, 'PROJECTS_ROOT', replacement_root):
+                    restored = coding_agent.AgentWorkspace('build-durable', persist=True)
+                    self.assertEqual(
+                        restored.read_file('src/app.js')['content'],
+                        'console.log("durable");',
+                    )
+                    self.assertEqual(restored.read_file('assets/logo.bin')['content'], 'binary')
+                    self.assertEqual(
+                        restored.rename_path('src/app.js', 'src/main.js'),
+                        {'old_path': 'src/app.js', 'new_path': 'src/main.js'},
+                    )
+                    self.assertEqual(restored.delete_file('assets/logo.bin'), {'deleted': 'assets/logo.bin'})
+                    with database.db_session() as db:
+                        persisted_paths = [
+                            row['file_path']
+                            for row in db.execute(
+                                'SELECT file_path FROM workspace_files WHERE build_id = ? ORDER BY file_path',
+                                ('build-durable',),
+                            ).fetchall()
+                        ]
+                    self.assertEqual(persisted_paths, ['src/main.js'])
 
     def test_static_project_preview_skips_unneeded_npm_install(self):
         from app.sandbox_runtime import _detect_preview_command
@@ -200,6 +247,7 @@ class CodingAgentTests(unittest.TestCase):
 
     def test_ai_interface_routes_discovery_through_langgraph_mcp_agent(self):
         from app import ai_interface
+        from LLM.providers import ProviderError
 
         expected = ai_interface.InitialAnalysisDraft(
             title='Agentic Extracted App',
@@ -215,15 +263,17 @@ class CodingAgentTests(unittest.TestCase):
             questions=[],
         )
 
+        router = Mock()
+        router.generate_structured.return_value = SimpleNamespace(parsed=expected)
         with patch.object(
             ai_interface,
-            'generate_structured_with_fallback',
-            return_value=expected,
-        ) as mocked:
+            '_get_model_router',
+            return_value=(router, ProviderError),
+        ):
             result = ai_interface.extract_initial_requirements('Build a money transfer app.')
 
-        self.assertTrue(mocked.called)
-        self.assertEqual(mocked.call_args.kwargs['max_retries'], 0)
+        router.generate_structured.assert_called_once()
+        self.assertEqual(router.generate_structured.call_args.kwargs['task'], 'discovery')
         self.assertEqual(result.title, 'Agentic Extracted App')
         self.assertEqual(result.requirements[0].statement, 'Users can transfer funds.')
 

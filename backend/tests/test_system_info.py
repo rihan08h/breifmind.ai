@@ -1,10 +1,29 @@
 import unittest
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+from app import database
 from app.schemas import BriefSection, ConflictItem, ProjectRecord, RequirementNode
 from app.system_info import collect_diagnostics_sync, get_capabilities, suggest_project_actions
 
 
 class SystemInfoTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.database_env = patch.dict(
+            os.environ,
+            {'BRIEFMIND_DB_PATH': str(Path(self.tmp.name) / 'diagnostics.sqlite')},
+            clear=False,
+        )
+        self.database_env.start()
+        database.init_db()
+
+    def tearDown(self):
+        self.database_env.stop()
+        self.tmp.cleanup()
+
     def test_capabilities_derive_from_schemas_and_registry(self):
         cap = get_capabilities()
         self.assertEqual(cap['service'], 'briefmind-backend')

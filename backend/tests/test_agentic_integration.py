@@ -2,8 +2,9 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from pydantic import BaseModel
@@ -113,91 +114,39 @@ class AgenticIntegrationTests(unittest.TestCase):
         self.assertEqual(env['BRIEFMIND_MCP_MODE'], 'readwrite')
         self.assertEqual(env['PYTHONUTF8'], '1')
 
-    def test_gemini_fallback_cascades_on_503_and_429(self):
-        calls = []
-
-        class _FakeResponse:
-            parsed = _DummyDraft(value='ok-fallback')
-            text = None
-
-        class _FakeModels:
-            def generate_content(self, *, model, **_kwargs):
-                calls.append(model)
-                if len(calls) == 1:
-                    raise RuntimeError('503 UNAVAILABLE: high demand')
-                if len(calls) == 2:
-                    raise RuntimeError('429 RESOURCE_EXHAUSTED')
-                return _FakeResponse()
-
-        class _FakeClient:
-            def __init__(self, api_key, **_kwargs):
-                self.models = _FakeModels()
-
-        with (
-            patch.object(gemini_client, '_ACTIVE_MODEL', None),
-            patch.dict(
-                os.environ,
-                {
-                    'GEMINI_API_KEY': 'test-key-value',
-                    'GEMINI_MODEL': 'model-primary',
-                    'GEMINI_FALLBACK_MODELS': 'model-fallback-1,model-fallback-2',
-                },
-                clear=False,
-            ),
-            patch('google.genai.Client', _FakeClient),
-            patch('time.sleep', return_value=None),
-        ):
-            result = gemini_client.generate_structured_with_fallback(
-                'test prompt',
-                _DummyDraft,
-                max_retries=0,
-            )
-            self.assertEqual(gemini_client._ACTIVE_MODEL, calls[-1])
-
-        self.assertEqual(result.value, 'ok-fallback')
-        self.assertGreaterEqual(len(calls), 3)
-
-    def test_slow_structured_model_falls_back_to_fast_model_without_long_chain(self):
-        calls = []
-
-        class _FakeResponse:
-            parsed = _DummyDraft(value='fast-fallback')
-            text = None
-
-        class _FakeModels:
-            def generate_content(self, *, model, **_kwargs):
-                calls.append(model)
-                if model == 'gemini-3.6-flash':
-                    raise RuntimeError('504 DEADLINE_EXCEEDED: request timed out')
-                return _FakeResponse()
-
-        class _FakeClient:
-            def __init__(self, api_key, **_kwargs):
-                self.models = _FakeModels()
-
-        with (
-            patch.object(gemini_client, '_ACTIVE_MODEL', None),
-            patch.object(
-                gemini_client,
-                'candidate_models',
-                return_value=[
-                    'gemini-3.6-flash',
-                    'gemini-2.0-pro',
-                    'gemini-3.5-flash-lite',
-                    'gemini-3.7-flash',
-                ],
-            ),
-            patch.dict(os.environ, {'GEMINI_API_KEY': 'test-key-value'}, clear=False),
-            patch('google.genai.Client', _FakeClient),
-        ):
+    def test_structured_compatibility_helper_uses_central_router_without_live_calls(self):
+        response = SimpleNamespace(parsed=_DummyDraft(value='router-response'))
+        router = Mock()
+        router.generate_structured.return_value = response
+        with patch('LLM.get_router', return_value=router):
             result = gemini_client.generate_structured_with_fallback(
                 'test prompt',
                 _DummyDraft,
                 max_retries=0,
             )
 
-        self.assertEqual(result.value, 'fast-fallback')
-        self.assertEqual(calls, ['gemini-3.6-flash', 'gemini-3.5-flash-lite'])
+        self.assertEqual(result.value, 'router-response')
+        router.generate_structured.assert_called_once()
+        self.assertEqual(router.generate_structured.call_args.kwargs['max_retries'], 0)
+
+    def test_structured_compatibility_helper_surfaces_router_provider_failure(self):
+        from LLM import ProviderError
+
+        router = Mock()
+        router.generate_structured.side_effect = ProviderError(
+            'All configured structured models failed.',
+            status_code=503,
+            retryable=True,
+        )
+        with patch('LLM.get_router', return_value=router):
+            with self.assertRaises(gemini_client.AIServiceError) as raised:
+                gemini_client.generate_structured_with_fallback(
+                    'test prompt',
+                    _DummyDraft,
+                    max_retries=0,
+                )
+
+        self.assertEqual(raised.exception.status_code, 503)
 
     def test_knowledge_store_and_briefmind_mcp_tools(self):
         with TemporaryDirectory() as temp_dir:
