@@ -17,14 +17,27 @@ import sys
 import threading
 import time
 from typing import Any, Optional
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .agent_orchestrator import build_safe_subprocess_env
-from .coding_agent import AgentWorkspace
+from .coding_agent import (
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    MAX_PROJECT_BYTES,
+    AgentWorkspace,
+    CodeAgentError,
+)
 from .repository import now_iso
 
 logger = logging.getLogger(__name__)
 
 E2B_WORKSPACE_PATH = '/home/user/workspace'
+
+
+class _NoPreviewRedirect(HTTPRedirectHandler):
+    def redirect_request(self, _request, _response, _code, _message, _headers, _new_url):
+        return None
 
 
 def _allow_unsafe_local_dev_runtime() -> bool:
@@ -54,6 +67,8 @@ def runtime_isolation_status() -> dict[str, Any]:
     docker_ok = _docker_daemon_ready()
     e2b_configured = _e2b_configured()
     local_opt_in = _allow_unsafe_local_dev_runtime()
+    production = os.getenv('ENVIRONMENT', '').strip().lower() == 'production'
+    preview_runtime_available = e2b_configured or docker_ok or local_opt_in
     mode = (
         'e2b_sandbox'
         if e2b_configured
@@ -66,11 +81,20 @@ def runtime_isolation_status() -> dict[str, Any]:
         'e2b_configured': e2b_configured,
         'unsafe_local_dev_enabled': local_opt_in,
         'terminal_available': e2b_configured or docker_ok or local_opt_in,
-        'preview_available': e2b_configured or docker_ok or local_opt_in,
+        'preview_runtime_available': preview_runtime_available,
+        'preview_base_domain_configured': bool(os.getenv('PREVIEW_BASE_DOMAIN', '').strip()),
+        'preview_origin_isolated': not production,
+        'preview_available': preview_runtime_available and not production,
+        'preview_public_block_reason': (
+            'Public previews are disabled in production until dedicated preview-domain '
+            'routing and TLS are implemented and verified.'
+            if production
+            else None
+        ),
     }
 
 
-def _upload_workspace_to_e2b(sandbox: Any, workspace_root: Path) -> None:
+def _upload_workspace_to_e2b(sandbox: Any, workspace_root: Path) -> int:
     excluded_dirs = {'.git', '.venv', 'venv', 'node_modules', '__pycache__'}
     files = []
     for current, dirs, names in os.walk(workspace_root, followlinks=False):
@@ -98,9 +122,88 @@ def _upload_workspace_to_e2b(sandbox: Any, workspace_root: Path) -> None:
     sandbox.commands.run(f'mkdir -p {E2B_WORKSPACE_PATH}')
     if files:
         sandbox.files.write_files(files)
+    return len(files)
 
 
-async def _run_e2b_terminal(websocket, build_id: str, workspace: AgentWorkspace) -> None:
+def _sandbox_metadata(build_id: str, purpose: str, user_id: Optional[str] = None) -> dict[str, str]:
+    from .database import ensure_db_initialized, get_connection
+    from .repository import get_agent_build
+
+    metadata = {'build_id': build_id, 'purpose': purpose}
+    ensure_db_initialized()
+    db = get_connection()
+    try:
+        record = get_agent_build(db, build_id)
+        if record:
+            if record.linked_project_id:
+                metadata['project_id'] = record.linked_project_id
+            if record.created_by:
+                metadata['owner_id'] = record.created_by
+    finally:
+        db.close()
+    if user_id:
+        metadata['owner_id'] = user_id
+    return metadata
+
+
+def _sync_e2b_workspace(sandbox: Any, workspace: AgentWorkspace) -> None:
+    entries = sandbox.files.list(E2B_WORKSPACE_PATH, depth=20)
+    remote_files: dict[str, bytes] = {}
+    total_bytes = 0
+    for entry in entries:
+        if getattr(getattr(entry, 'type', None), 'value', None) != 'file':
+            continue
+        if getattr(entry, 'symlink_target', None):
+            continue
+        remote_path = entry.path
+        prefix = f'{E2B_WORKSPACE_PATH}/'
+        if not remote_path.startswith(prefix):
+            raise RuntimeError('E2B returned a workspace path outside the build directory.')
+        relative = remote_path[len(prefix):]
+        parts = relative.split('/')
+        if any(part in ('.git', '.venv', 'venv', 'node_modules', '__pycache__') for part in parts):
+            continue
+        try:
+            workspace._target(relative)
+        except CodeAgentError as exc:
+            # Secret-like files are excluded from synchronization; invalid paths are rejected.
+            if any(
+                part.lower() == '.env'
+                or part.lower().startswith('.env.')
+                or part.lower() in ('.npmrc', '.netrc', 'id_rsa', 'id_ed25519')
+                or part.lower().endswith(('.pem', '.key'))
+                for part in parts
+            ):
+                continue
+            raise RuntimeError(f'E2B returned an invalid workspace path: {relative}') from exc
+        if getattr(entry, 'size', 0) > MAX_FILE_BYTES:
+            raise RuntimeError(f'E2B workspace file exceeds the supported size: {relative}')
+        content = sandbox.files.read(remote_path, format='bytes')
+        total_bytes += len(content)
+        if total_bytes > MAX_PROJECT_BYTES:
+            raise RuntimeError('E2B workspace exceeds the supported project size.')
+        if len(remote_files) >= MAX_FILES:
+            raise RuntimeError(f'E2B workspace exceeds the {MAX_FILES}-file limit.')
+        remote_files[relative] = content
+
+    for relative in workspace._all_file_paths():
+        if relative not in remote_files:
+            target = workspace._target(relative)
+            if target.is_file():
+                target.unlink()
+    for relative, content in remote_files.items():
+        result = workspace.write_bytes(relative, content)
+        if 'error' in result:
+            raise RuntimeError(f'Could not synchronize E2B file {relative}: {result["error"]}')
+    workspace.sync_to_database(replace=True)
+
+
+async def _run_e2b_terminal(
+    websocket,
+    build_id: str,
+    workspace: AgentWorkspace,
+    user_id: Optional[str] = None,
+) -> None:
     try:
         from e2b import PtySize, Sandbox
     except ImportError:
@@ -112,9 +215,10 @@ async def _run_e2b_terminal(websocket, build_id: str, workspace: AgentWorkspace)
     await websocket.send_text('\x1b[36mStarting isolated E2B terminal...\x1b[0m\r\n')
     try:
         def create_session():
+            workspace.sync_to_database(replace=True)
             sandbox = Sandbox.create(
                 timeout=3600,
-                metadata={'build_id': build_id},
+                metadata=_sandbox_metadata(build_id, 'terminal', user_id),
                 network={
                     'allow_public_traffic': False,
                     'expose_localhost_ports': False,
@@ -199,11 +303,23 @@ async def _run_e2b_terminal(websocket, build_id: str, workspace: AgentWorkspace)
                 await asyncio.to_thread(sandbox.pty.kill, terminal.pid)
             except Exception:
                 logger.exception('Unable to stop E2B terminal process for build %s.', build_id)
+        sync_error: Optional[str] = None
+        try:
+            await asyncio.to_thread(_sync_e2b_workspace, sandbox, workspace)
+        except Exception as exc:
+            logger.exception('Unable to synchronize E2B workspace for build %s.', build_id)
+            sync_error = str(exc)[:300]
         try:
             await asyncio.to_thread(sandbox.kill)
         except Exception as exc:
             logger.exception('Unable to stop E2B sandbox for build %s.', build_id)
-            await websocket.send_text(f'\x1b[31mUnable to stop E2B sandbox: {exc}\x1b[0m\r\n')
+            if sync_error is None:
+                sync_error = f'Unable to stop E2B sandbox: {exc}'[:300]
+        if sync_error:
+            try:
+                await websocket.send_text(f'\x1b[31mE2B cleanup warning: {sync_error}\x1b[0m\r\n')
+            except Exception:
+                logger.debug('WebSocket closed before E2B cleanup warning could be delivered.')
 
 
 def _find_free_port() -> int:
@@ -292,6 +408,11 @@ class ManagedProcess:
     remote_sandbox: Any = None
     remote_host: Optional[str] = None
     remote_token: Optional[str] = None
+    workspace_synced: bool = False
+    preview_healthy: bool = False
+    preview_health_status: Optional[int] = None
+    preview_health_checked_at: Optional[str] = None
+    preview_health_error: Optional[str] = None
 
     @property
     def running(self) -> bool:
@@ -308,6 +429,11 @@ class ManagedProcess:
             'port': self.port,
             'mode': self.mode,
             'preview_url': f'/api/agent/builds/{self.build_id}/preview/',
+            'workspace_synced': self.workspace_synced,
+            'preview_healthy': self.running and self.preview_healthy,
+            'preview_health_status': self.preview_health_status,
+            'preview_health_checked_at': self.preview_health_checked_at,
+            'preview_health_error': self.preview_health_error,
             'started_at': self.started_at,
             'logs': list(self.logs)[-80:],
         }
@@ -352,6 +478,11 @@ class SandboxProcessSupervisor:
                     'port': None,
                     'mode': None,
                     'preview_url': None,
+                    'workspace_synced': False,
+                    'preview_healthy': False,
+                    'preview_health_status': None,
+                    'preview_health_checked_at': None,
+                    'preview_health_error': None,
                     'started_at': None,
                     'logs': [],
                 }
@@ -384,64 +515,117 @@ class SandboxProcessSupervisor:
         with self._build_lock(build_id):
             iso = runtime_isolation_status()
             if not iso['preview_available']:
+                if iso.get('preview_public_block_reason'):
+                    raise RuntimeError(iso['preview_public_block_reason'])
                 raise RuntimeError(
                     'Isolated preview runtime is unavailable: configure E2B_API_KEY, start Docker Desktop, '
                     'or explicitly opt in with ALLOW_UNSAFE_LOCAL_DEV_RUNTIME for local development.'
                 )
-            workspace = AgentWorkspace(build_id)
+            workspace = AgentWorkspace(build_id, persist=True)
+            workspace.sync_to_database(replace=True)
+            workspace_files = workspace.list_files()
+            if not workspace_files:
+                raise RuntimeError('Cannot start a preview because the workspace has no generated files.')
             with self._lock:
                 existing = self._procs.get(build_id)
-                if existing and existing.running:
+                if existing and existing.running and existing.preview_healthy:
                     return existing.status_dict()
+                if existing and existing.running:
+                    self.stop(build_id)
 
             if iso.get('e2b_configured'):
-                return self._start_e2b_preview(build_id, workspace)
+                self._start_e2b_preview(build_id, workspace)
+            else:
+                port = _find_free_port()
+                cmd, mode = _detect_preview_command(workspace.root, port)
+                env = build_safe_subprocess_env({'PORT': str(port), 'BROWSER': 'none'})
 
-            port = _find_free_port()
-            cmd, mode = _detect_preview_command(workspace.root, port)
-            env = build_safe_subprocess_env({'PORT': str(port), 'BROWSER': 'none'})
+                if mode.startswith('vite') and not (workspace.root / 'node_modules').exists():
+                    npm_bin = shutil.which('npm.cmd') or shutil.which('npm') or 'npm'
+                    subprocess.run(
+                        [npm_bin, 'install', '--no-audit', '--no-fund'],
+                        cwd=str(workspace.root),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=180,
+                    )
 
-            if mode.startswith('vite') and not (workspace.root / 'node_modules').exists():
-                npm_bin = shutil.which('npm.cmd') or shutil.which('npm') or 'npm'
-                subprocess.run(
-                    [npm_bin, 'install', '--no-audit', '--no-fund'],
+                proc = subprocess.Popen(
+                    cmd,
                     cwd=str(workspace.root),
                     env=env,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
                     text=True,
-                    timeout=180,
+                    bufsize=1,
                 )
+                managed = ManagedProcess(
+                    build_id=build_id,
+                    port=port,
+                    mode=mode,
+                    command=cmd,
+                    process=proc,
+                    workspace_synced=True,
+                )
+                with self._lock:
+                    self._procs[build_id] = managed
+                t = threading.Thread(target=self._pump_logs, args=(managed,), daemon=True)
+                t.start()
 
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(workspace.root),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            managed = ManagedProcess(
-                build_id=build_id,
-                port=port,
-                mode=mode,
-                command=cmd,
-                process=proc,
-            )
             with self._lock:
-                self._procs[build_id] = managed
-            t = threading.Thread(target=self._pump_logs, args=(managed,), daemon=True)
-            t.start()
-
-            deadline = time.monotonic() + 4.0
-            while time.monotonic() < deadline and managed.running:
-                try:
-                    with socket.create_connection(('127.0.0.1', port), timeout=0.2):
-                        break
-                except OSError:
-                    time.sleep(0.15)
-
+                managed = self._procs[build_id]
+            if not self._wait_for_preview_health(
+                managed,
+                timeout_seconds=90.0 if managed.remote_sandbox is not None else 12.0,
+            ):
+                detail = managed.preview_health_error or 'preview did not return a healthy response'
+                self.stop(build_id)
+                raise RuntimeError(f'Preview health verification failed: {detail}')
             return managed.status_dict()
+
+    def _wait_for_preview_health(
+        self,
+        managed: ManagedProcess,
+        *,
+        timeout_seconds: float,
+    ) -> bool:
+        deadline = time.monotonic() + timeout_seconds
+        last_error = 'preview did not respond before the health-check deadline'
+        while managed.running and time.monotonic() < deadline:
+            if managed.remote_host:
+                url = f'https://{managed.remote_host}/'
+            else:
+                url = f'http://127.0.0.1:{managed.port}/'
+            headers = (
+                {'e2b-traffic-access-token': managed.remote_token}
+                if managed.remote_host and managed.remote_token
+                else {}
+            )
+            try:
+                request = Request(url, headers=headers)
+                with build_opener(_NoPreviewRedirect).open(request, timeout=3.0) as response:
+                    status = int(response.status)
+                if 200 <= status < 300:
+                    managed.workspace_synced = True
+                    managed.preview_healthy = True
+                    managed.preview_health_status = status
+                    managed.preview_health_checked_at = now_iso()
+                    managed.preview_health_error = None
+                    return True
+                last_error = f'preview returned HTTP {status}'
+            except HTTPError as exc:
+                last_error = f'preview returned HTTP {exc.code}'
+                exc.close()
+            except (URLError, TimeoutError, OSError) as exc:
+                last_error = str(exc).splitlines()[0][:200] or exc.__class__.__name__
+            managed.preview_healthy = False
+            managed.preview_health_error = last_error
+            time.sleep(0.5)
+
+        managed.preview_health_checked_at = now_iso()
+        managed.preview_health_error = last_error
+        return False
 
     def _start_e2b_preview(self, build_id: str, workspace: AgentWorkspace) -> dict[str, Any]:
         try:
@@ -455,13 +639,15 @@ class SandboxProcessSupervisor:
         try:
             sandbox = Sandbox.create(
                 timeout=3600,
-                metadata={'build_id': build_id, 'purpose': 'preview'},
+                metadata=_sandbox_metadata(build_id, 'preview'),
                 network={
                     'allow_public_traffic': False,
                     'expose_localhost_ports': False,
                 },
             )
-            _upload_workspace_to_e2b(sandbox, workspace.root)
+            uploaded_file_count = _upload_workspace_to_e2b(sandbox, workspace.root)
+            if uploaded_file_count == 0:
+                raise RuntimeError('The workspace upload did not contain any files.')
             _, mode = _detect_preview_command(workspace.root, 5173)
             port = 5173 if mode.startswith('vite') else 8000
             if mode.startswith('vite'):
@@ -483,6 +669,7 @@ class SandboxProcessSupervisor:
                 remote_sandbox=sandbox,
                 remote_host=remote_host,
                 remote_token=sandbox.traffic_access_token,
+                workspace_synced=True,
             )
             with self._lock:
                 self._procs[build_id] = managed
@@ -532,20 +719,18 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
     Never silently falls back to an unrestricted host shell unless ALLOW_UNSAFE_LOCAL_DEV_RUNTIME=true.
     """
     auth_required = os.getenv('AUTH_REQUIRED', 'false').strip().lower() in ('1', 'true', 'yes')
+    authenticated_user_id: Optional[str] = None
     if auth_required:
-        token = websocket.query_params.get('token') or ''
-        auth_header = websocket.headers.get('authorization') or ''
-        if not token and auth_header.lower().startswith('bearer '):
-            token = auth_header.split(' ', 1)[1].strip()
-        if not token:
-            await websocket.close(code=4401, reason='Authentication token required.')
+        ticket = websocket.query_params.get('ticket') or ''
+        if not ticket:
+            await websocket.close(code=4401, reason='Terminal access ticket required.')
             return
         try:
-            from .security import decode_token
+            from .security import decode_terminal_token
 
-            token_payload = decode_token(token, expected_type='access')
+            token_payload = decode_terminal_token(ticket, build_id)
         except Exception:
-            await websocket.close(code=4401, reason='Invalid or expired token.')
+            await websocket.close(code=4401, reason='Invalid or expired terminal ticket.')
             return
         from .database import get_connection
         from .repository import agent_build_access_allowed, get_agent_build
@@ -553,21 +738,57 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
         db = get_connection()
         try:
             user_id = token_payload.get('sub')
-            if not isinstance(user_id, str):
+            session_id = token_payload.get('sid')
+            ticket_id = token_payload.get('jti')
+            if (
+                not isinstance(user_id, str)
+                or not isinstance(session_id, str)
+                or not isinstance(ticket_id, str)
+            ):
                 await websocket.close(code=4403, reason='Build access denied.')
                 return
-            user = db.execute('SELECT id FROM users WHERE id = ?', (user_id,)).fetchone()
+            user = db.execute(
+                """
+                SELECT u.id FROM users u
+                JOIN auth_sessions s ON s.user_id = u.id
+                JOIN terminal_tickets t ON t.user_id = u.id AND t.session_id = s.id
+                WHERE u.id = ? AND s.id = ? AND s.revoked_at IS NULL
+                  AND s.expires_at > ? AND t.id = ? AND t.build_id = ?
+                  AND t.used_at IS NULL AND t.expires_at > ?
+                """,
+                (
+                    user_id,
+                    session_id,
+                    now_iso(),
+                    ticket_id,
+                    build_id,
+                    now_iso(),
+                ),
+            ).fetchone()
             build = get_agent_build(db, build_id)
             if not user or not build:
                 await websocket.close(code=4403, reason='Build access denied.')
                 return
-            if not agent_build_access_allowed(db, build, user_id):
+            if token_payload.get('role') != 'admin' and not agent_build_access_allowed(db, build, user_id):
                 await websocket.close(code=4403, reason='Build access denied.')
                 return
+            consumed = db.execute(
+                """
+                UPDATE terminal_tickets SET used_at = ?
+                WHERE id = ? AND build_id = ? AND user_id = ? AND session_id = ?
+                  AND used_at IS NULL AND expires_at > ?
+                """,
+                (now_iso(), ticket_id, build_id, user_id, session_id, now_iso()),
+            )
+            if consumed.rowcount != 1:
+                await websocket.close(code=4401, reason='Terminal ticket has already been used.')
+                return
+            db.commit()
+            authenticated_user_id = user_id
         finally:
             db.close()
 
-    workspace = AgentWorkspace(build_id)
+    workspace = AgentWorkspace(build_id, persist=True)
     env = build_safe_subprocess_env({'TERM': 'xterm-256color'})
     await websocket.accept()
 
@@ -583,7 +804,7 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
         return
 
     if iso.get('e2b_configured'):
-        await _run_e2b_terminal(websocket, build_id, workspace)
+        await _run_e2b_terminal(websocket, build_id, workspace, authenticated_user_id)
         return
 
     if iso['docker_ready']:
@@ -815,6 +1036,7 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
             if active_task and not active_task.done():
                 active_task.cancel()
             await _kill_active()
+            await _persist_terminal_workspace(websocket, workspace, build_id)
         return
 
     is_posix_pty = os.name == 'posix'
@@ -861,6 +1083,7 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
                 pass
             if proc.poll() is None:
                 proc.terminate()
+            await _persist_terminal_workspace(websocket, workspace, build_id)
         return
 
     # Windows real interactive terminal (works on both Selector and Proactor event loops)
@@ -955,3 +1178,15 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
     finally:
         if running_proc and running_proc.poll() is None:
             running_proc.terminate()
+        await _persist_terminal_workspace(websocket, workspace, build_id)
+
+
+async def _persist_terminal_workspace(websocket, workspace: AgentWorkspace, build_id: str) -> None:
+    try:
+        await asyncio.to_thread(workspace.sync_to_database, replace=True)
+    except Exception as exc:
+        logger.exception('Unable to persist terminal workspace for build %s.', build_id)
+        try:
+            await websocket.send_text(f'\x1b[31mWorkspace persistence failed: {exc}\x1b[0m\r\n')
+        except Exception:
+            logger.debug('WebSocket closed before workspace persistence warning could be delivered.')
