@@ -348,11 +348,29 @@ def get_agent_build(
     return AgentBuildRecord.model_validate_json(row['payload_json'])
 
 
+def agent_build_access_allowed(
+    db: sqlite3.Connection,
+    record: AgentBuildRecord,
+    user_id: str,
+) -> bool:
+    if record.created_by == user_id:
+        return True
+    if not record.linked_project_id:
+        return False
+    membership = db.execute(
+        'SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?',
+        (record.linked_project_id, user_id),
+    ).fetchone()
+    return membership is not None
+
+
 def save_agent_build(
     db: sqlite3.Connection,
     record: AgentBuildRecord,
 ) -> AgentBuildRecord:
-    payload = record.model_dump_json()
+    payload_data = record.model_dump(mode='json')
+    payload_data['created_by'] = record.created_by
+    payload = json.dumps(payload_data)
     db.execute(
         """
         INSERT INTO agent_builds (id, linked_project_id, title, payload_json, created_at, updated_at)

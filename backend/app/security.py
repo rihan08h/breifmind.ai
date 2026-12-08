@@ -69,6 +69,28 @@ def decode_token(token: str, expected_type: Literal['access', 'refresh'] = 'acce
     return payload
 
 
+def create_preview_token(*, user_id: str, build_id: str, ttl_seconds: int = 300) -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode(
+        {
+            'sub': user_id,
+            'type': 'preview',
+            'build_id': build_id,
+            'iat': int(now.timestamp()),
+            'exp': int((now + timedelta(seconds=ttl_seconds)).timestamp()),
+        },
+        _jwt_secret(),
+        algorithm=JWT_ALGORITHM,
+    )
+
+
+def decode_preview_token(token: str, build_id: str) -> dict[str, Any]:
+    payload = jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALGORITHM])
+    if payload.get('type') != 'preview' or payload.get('build_id') != build_id:
+        raise jwt.InvalidTokenError('Preview token is not valid for this build.')
+    return payload
+
+
 class SlidingWindowRateLimiter:
     def __init__(self, max_requests: int = 120, window_seconds: int = 60):
         self.max_requests = max_requests

@@ -183,6 +183,7 @@ class ProjectAgentResponse(BaseModel):
 class AgentBuildRecord(BaseModel):
     id: str
     linked_project_id: Optional[str] = None
+    created_by: Optional[str] = Field(default=None, exclude=True)
     title: str
     files: List[str] = Field(default_factory=list)
     messages: List[ProjectAgentMessage] = Field(default_factory=list)
