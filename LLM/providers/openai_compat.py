@@ -7,16 +7,7 @@ from typing import Optional, Type
 
 from pydantic import BaseModel
 
-from .base import BaseProvider, LLMResponse, ProviderError
-
-
-def _classify_error(detail: str) -> tuple[int, bool]:
-    upper = detail.upper()
-    if '429' in upper or 'RATE' in upper:
-        return 429, True
-    if any(tok in upper for tok in ('500', '502', '503', '504', 'TIMEOUT', 'CONNECTION')):
-        return 503, True
-    return 502, False
+from .base import BaseProvider, LLMResponse, ProviderError, classify_provider_error
 
 
 class OpenAICompatibleProvider(BaseProvider):
@@ -37,7 +28,7 @@ class OpenAICompatibleProvider(BaseProvider):
         return OpenAI(
             api_key=self._api_key,
             base_url=self._base_url,
-            timeout=25.0,
+            timeout=30.0,
             max_retries=0,
         )
 
@@ -79,7 +70,7 @@ class OpenAICompatibleProvider(BaseProvider):
             )
         except Exception as exc:  # noqa: BLE001
             detail = str(exc)
-            status, retryable = _classify_error(detail)
+            status, retryable = classify_provider_error(exc)
             raise ProviderError(
                 detail.splitlines()[0][:240],
                 provider=self.name,
@@ -127,9 +118,11 @@ class OpenAICompatibleProvider(BaseProvider):
                 output_tokens=getattr(usage, 'completion_tokens', None),
                 parsed=validated,
             )
+        except ProviderError:
+            raise
         except Exception as exc:  # noqa: BLE001
             detail = str(exc)
-            status, retryable = _classify_error(detail)
+            status, retryable = classify_provider_error(exc)
             raise ProviderError(
                 detail.splitlines()[0][:240],
                 provider=self.name,
@@ -144,8 +137,10 @@ class OpenAICompatibleProvider(BaseProvider):
             items = client.models.list()
             return sorted(getattr(m, 'id', '') for m in items.data if getattr(m, 'id', ''))
         except Exception as exc:  # noqa: BLE001
+            status, retryable = classify_provider_error(exc)
             raise ProviderError(
                 f'Model listing failed: {str(exc)[:200]}',
                 provider=self.name,
-                status_code=502,
+                status_code=status,
+                retryable=retryable,
             ) from exc

@@ -5,15 +5,24 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+import threading
+import time
 from typing import Any, Optional
 
 from dotenv import load_dotenv
 
-from .providers import BaseProvider, GeminiProvider, OpenAICompatibleProvider
+from .providers import (
+    BaseProvider,
+    GeminiProvider,
+    OpenAICompatibleProvider,
+    ProviderError,
+    classify_provider_error,
+)
 
 LLM_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = LLM_ROOT.parent
 MODELS_CONFIG_PATH = LLM_ROOT / 'models.json'
+MODEL_CATALOG_TTL_SECONDS = 300
 
 # Load backend/.env and repo .env if present (never override explicit process env).
 for _env_file in (REPO_ROOT / '.env', REPO_ROOT / 'backend' / '.env', LLM_ROOT / '.env'):
@@ -81,9 +90,12 @@ class ModelRegistry:
         self.config_path = config_path
         self.providers: dict[str, ProviderSpec] = {}
         self.models: list[ModelSpec] = []
+        self._catalog_cache: dict[str, tuple[float, frozenset[str]]] = {}
+        self._catalog_lock = threading.Lock()
         self.reload()
 
     def reload(self) -> None:
+        self._catalog_cache.clear()
         raw = json.loads(self.config_path.read_text(encoding='utf-8'))
         self.providers = {
             name: ProviderSpec(
@@ -127,6 +139,66 @@ class ModelRegistry:
 
     def configured_models(self) -> list[ModelSpec]:
         return [m for m in self.models if self.is_model_configured(m)]
+
+    def _provider_model_names(
+        self,
+        provider_name: str,
+        *,
+        force_refresh: bool = False,
+    ) -> frozenset[str]:
+        with self._catalog_lock:
+            cached = self._catalog_cache.get(provider_name)
+            if (
+                cached
+                and not force_refresh
+                and time.monotonic() - cached[0] < MODEL_CATALOG_TTL_SECONDS
+            ):
+                return cached[1]
+
+            try:
+                model_names = frozenset(self.build_provider(provider_name).list_models())
+            except ProviderError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                status_code, retryable = classify_provider_error(exc)
+                raise ProviderError(
+                    f'Model catalogue request failed: {str(exc).splitlines()[0][:200]}',
+                    provider=provider_name,
+                    status_code=status_code,
+                    retryable=retryable,
+                ) from exc
+            self._catalog_cache[provider_name] = (time.monotonic(), model_names)
+            return model_names
+
+    def verified_configured_models(self, *, force_refresh: bool = False) -> list[ModelSpec]:
+        """Return configured model specs whose identifiers appear in a live provider catalogue."""
+        configured = self.configured_models()
+        if not configured:
+            return []
+
+        model_names_by_provider: dict[str, frozenset[str]] = {}
+        failures: list[ProviderError] = []
+        for provider_name in dict.fromkeys(model.provider for model in configured):
+            try:
+                model_names_by_provider[provider_name] = self._provider_model_names(
+                    provider_name,
+                    force_refresh=force_refresh,
+                )
+            except ProviderError as exc:
+                failures.append(exc)
+
+        verified = [
+            model
+            for model in configured
+            if model.model_name in model_names_by_provider.get(model.provider, ())
+        ]
+        if not verified and failures:
+            raise ProviderError(
+                'No configured provider model catalogue could be verified.',
+                status_code=503,
+                retryable=True,
+            ) from failures[0]
+        return verified
 
     def build_provider(self, provider_name: str) -> BaseProvider:
         spec = self.providers.get(provider_name)

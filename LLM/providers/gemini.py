@@ -6,18 +6,7 @@ from typing import Optional, Type
 
 from pydantic import BaseModel
 
-from .base import BaseProvider, LLMResponse, ProviderError
-
-
-def _classify_error(detail: str) -> tuple[int, bool]:
-    upper = detail.upper()
-    if '429' in upper or 'RESOURCE_EXHAUSTED' in upper:
-        return 429, True
-    if any(tok in upper for tok in ('503', '504', 'UNAVAILABLE', 'OVERLOADED', 'TIMEOUT')):
-        return 503, True
-    if any(tok in upper for tok in ('404', 'NOT_FOUND', '403', 'PERMISSION_DENIED')):
-        return 502, True
-    return 502, False
+from .base import BaseProvider, LLMResponse, ProviderError, classify_provider_error
 
 
 class GeminiProvider(BaseProvider):
@@ -36,7 +25,29 @@ class GeminiProvider(BaseProvider):
                 provider=self.name,
                 status_code=503,
             ) from exc
-        return genai.Client(api_key=self._api_key, http_options=types.HttpOptions(timeout=25_000))
+        return genai.Client(api_key=self._api_key, http_options=types.HttpOptions(timeout=30_000))
+
+    def list_models(self) -> list[str]:
+        client = self._client()
+        try:
+            models = []
+            for item in client.models.list():
+                actions = [
+                    str(action).lower()
+                    for action in (getattr(item, 'supported_actions', None) or [])
+                ]
+                name = (getattr(item, 'name', '') or '').removeprefix('models/')
+                if name and (not actions or 'generatecontent' in actions):
+                    models.append(name)
+            return sorted(set(models))
+        except Exception as exc:  # noqa: BLE001
+            status, retryable = classify_provider_error(exc)
+            raise ProviderError(
+                f'Model listing failed: {str(exc).splitlines()[0][:200]}',
+                provider=self.name,
+                status_code=status,
+                retryable=retryable,
+            ) from exc
 
     def generate_text(
         self,
@@ -74,7 +85,7 @@ class GeminiProvider(BaseProvider):
             )
         except Exception as exc:  # noqa: BLE001
             detail = str(exc)
-            status, retryable = _classify_error(detail)
+            status, retryable = classify_provider_error(exc)
             raise ProviderError(
                 detail.splitlines()[0][:240],
                 provider=self.name,
@@ -140,7 +151,7 @@ class GeminiProvider(BaseProvider):
             raise
         except Exception as exc:  # noqa: BLE001
             detail = str(exc)
-            status, retryable = _classify_error(detail)
+            status, retryable = classify_provider_error(exc)
             raise ProviderError(
                 detail.splitlines()[0][:240],
                 provider=self.name,

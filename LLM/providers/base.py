@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import re
 from typing import Any, Optional, Type
 
 from pydantic import BaseModel
@@ -25,6 +26,54 @@ class ProviderError(RuntimeError):
         self.model = model
         self.status_code = status_code
         self.retryable = retryable
+
+
+RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def classify_provider_error(error: Exception) -> tuple[int, bool]:
+    """Return an HTTP-like status and whether a failed provider call is transient."""
+    status_candidates = (
+        getattr(error, 'status_code', None),
+        getattr(error, 'code', None),
+        getattr(getattr(error, 'response', None), 'status_code', None),
+    )
+    for candidate in status_candidates:
+        try:
+            status = int(candidate)
+        except (TypeError, ValueError):
+            continue
+        if status in RETRYABLE_HTTP_STATUSES:
+            return status, True
+        if 400 <= status < 500:
+            return status, status == 404
+
+    detail = str(error).upper()
+    match = re.search(r'\b(429|500|502|503|504)\b', detail)
+    if match:
+        return int(match.group(1)), True
+    if 'RESOURCE_EXHAUSTED' in detail or 'RATE LIMIT' in detail:
+        return 429, True
+    if any(token in detail for token in ('UNAVAILABLE', 'OVERLOADED', 'SERVICE UNAVAILABLE')):
+        return 503, True
+    if 'INTERNAL' in detail:
+        return 500, True
+    if any(token in detail for token in ('TIMEOUT', 'TIMED OUT', 'DEADLINE_EXCEEDED')):
+        return 504, True
+    if any(
+        token in detail
+        for token in (
+            'CONNECTION',
+            'NETWORK',
+            'TEMPORARY FAILURE',
+            'NAME RESOLUTION',
+            'REMOTE PROTOCOL',
+        )
+    ):
+        return 502, True
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return 504 if isinstance(error, TimeoutError) else 502, True
+    return 502, False
 
 
 @dataclass
