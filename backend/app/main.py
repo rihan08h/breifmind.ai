@@ -168,11 +168,17 @@ app.include_router(auth_router)
 
 
 @app.exception_handler(Exception)
-async def _unhandled_exception_handler(_request: Request, exc: Exception):
-    """Return structured JSON inside CORSMiddleware so browsers never mask 500s as Network Error."""
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    """Return structured JSON with CORS headers so browsers never mask 500s as Network Error."""
+    headers: dict[str, str] = {}
+    origin = request.headers.get('origin')
+    if origin and (origin in allow_origins or '*' in allow_origins):
+        headers['Access-Control-Allow-Origin'] = origin
+        headers['Access-Control-Allow-Credentials'] = 'true'
     return JSONResponse(
         status_code=500,
         content={'detail': f'Internal server error: {str(exc)[:300]}'},
+        headers=headers,
     )
 
 
