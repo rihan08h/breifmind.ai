@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { getBuildTerminalWsUrl } from '../services/api';
+import {
+  createBuildTerminalAccessRemote,
+  getBuildTerminalWsUrl,
+} from '../services/api';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export default function BuildTerminal({ buildId, fullHeight = false, isActive = true }) {
@@ -54,25 +57,37 @@ export default function BuildTerminal({ buildId, fullHeight = false, isActive = 
     const resizeObserver = new ResizeObserver(safeFit);
     resizeObserver.observe(containerRef.current);
 
-    const ws = new WebSocket(getBuildTerminalWsUrl(buildId));
-    wsRef.current = ws;
-    ws.onopen = () => {
-      setStatus('connected');
-      safeFit();
-      term.focus();
-    };
-    ws.onmessage = (event) => {
-      if (typeof event.data === 'string') {
-        term.write(event.data);
+    let ws = null;
+    let cancelled = false;
+    const connect = async () => {
+      try {
+        const { ticket } = await createBuildTerminalAccessRemote(buildId);
+        if (cancelled) return;
+        ws = new WebSocket(getBuildTerminalWsUrl(buildId, ticket));
+        wsRef.current = ws;
+        ws.onopen = () => {
+          setStatus('connected');
+          safeFit();
+          term.focus();
+        };
+        ws.onmessage = (event) => {
+          if (typeof event.data === 'string') {
+            term.write(event.data);
+          }
+        };
+        ws.onerror = () => {
+          setStatus('error');
+          term.writeln('\r\n\x1b[31m[WebSocket error — verify backend connectivity]\x1b[0m');
+        };
+        ws.onclose = () => {
+          setStatus('closed');
+        };
+      } catch (error) {
+        setStatus('error');
+        term.writeln(`\r\n\x1b[31m[Terminal access failed: ${error?.response?.data?.detail || error.message}]\x1b[0m`);
       }
     };
-    ws.onerror = () => {
-      setStatus('error');
-      term.writeln('\r\n\x1b[31m[WebSocket error — verify backend is running on port 8000]\x1b[0m');
-    };
-    ws.onclose = () => {
-      setStatus('closed');
-    };
+    void connect();
 
     const dataDisposable = term.onData((data) => {
       if (ws.readyState === WebSocket.OPEN) {
@@ -86,7 +101,8 @@ export default function BuildTerminal({ buildId, fullHeight = false, isActive = 
       window.removeEventListener('resize', safeFit);
       resizeObserver.disconnect();
       dataDisposable.dispose();
-      ws.close();
+      cancelled = true;
+      ws?.close();
       wsRef.current = null;
       term.dispose();
       termRef.current = null;

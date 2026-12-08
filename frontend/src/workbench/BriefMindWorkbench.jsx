@@ -15,6 +15,7 @@ import CommandPalette from './CommandPalette';
 function AuthModal({ onClose }) {
   const loginUser = useAppStore((s) => s.loginUser);
   const registerUser = useAppStore((s) => s.registerUser);
+  const syncProjectsFromBackend = useAppStore((s) => s.syncProjectsFromBackend);
   const [mode, setMode] = useState('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -32,6 +33,7 @@ function AuthModal({ onClose }) {
       } else {
         await registerUser({ name, email, password });
       }
+      await syncProjectsFromBackend();
       onClose();
     } catch (err) {
       setError(err?.response?.data?.detail || err.message);
@@ -290,7 +292,10 @@ function SettingsModal({ onClose }) {
             {currentUser ? (
               <button
                 type="button"
-                onClick={logoutUser}
+                onClick={async () => {
+                  await logoutUser();
+                  useWorkbenchStore.getState().resetUserWorkspace();
+                }}
                 className="rounded border border-rose-500/40 px-2.5 py-1 text-[11px] text-rose-300"
               >
                 Sign Out
@@ -316,13 +321,17 @@ function SettingsModal({ onClose }) {
 
 export default function BriefMindWorkbench() {
   const activeProjectId = useAppStore((s) => s.activeProjectId);
+  const currentUser = useAppStore((s) => s.currentUser);
+  const authRequired = useAppStore((s) => s.authRequired);
   const syncProjectsFromBackend = useAppStore((s) => s.syncProjectsFromBackend);
   const loadCapabilities = useAppStore((s) => s.loadCapabilities);
   const loadAgentStatus = useAppStore((s) => s.loadAgentStatus);
   const loadCurrentUser = useAppStore((s) => s.loadCurrentUser);
+  const loadAuthConfig = useAppStore((s) => s.loadAuthConfig);
   const setActiveProjectId = useAppStore((s) => s.setActiveProjectId);
   const loadProjectIntelligence = useAppStore((s) => s.loadProjectIntelligence);
   const loadProjectAgentMessages = useAppStore((s) => s.loadProjectAgentMessages);
+  const expireAuthSession = useAppStore((s) => s.expireAuthSession);
 
   const wb = useWorkbenchStore();
 
@@ -348,12 +357,19 @@ export default function BriefMindWorkbench() {
     let cancelled = false;
     (async () => {
       await Promise.allSettled([
+        loadAuthConfig(),
         loadCurrentUser(),
         loadCapabilities(),
         loadAgentStatus(),
-        syncProjectsFromBackend(),
       ]);
       if (cancelled) return;
+
+      const initialState = useAppStore.getState();
+      if (!initialState.authRequired || initialState.currentUser) {
+        await syncProjectsFromBackend().catch(() => null);
+      } else {
+        useWorkbenchStore.getState().setAuthModalOpen(true);
+      }
 
       const state = useAppStore.getState();
       const firstId = state.activeProjectId || state.projects[0]?.id || null;
@@ -372,11 +388,21 @@ export default function BriefMindWorkbench() {
     };
   }, [
     loadCurrentUser,
+    loadAuthConfig,
     loadCapabilities,
     loadAgentStatus,
     syncProjectsFromBackend,
     handleSwitchProject,
   ]);
+
+  useEffect(() => {
+    const expireSession = () => {
+      expireAuthSession();
+      useWorkbenchStore.getState().resetUserWorkspace();
+    };
+    window.addEventListener('briefmind-session-expired', expireSession);
+    return () => window.removeEventListener('briefmind-session-expired', expireSession);
+  }, [expireAuthSession]);
 
   // Global IDE keyboard shortcuts
   useEffect(() => {
@@ -430,6 +456,17 @@ export default function BriefMindWorkbench() {
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };
+
+  if (authRequired && !currentUser) {
+    return (
+      <div
+        data-theme={wb.theme}
+        className="flex h-screen w-screen items-center justify-center bg-[var(--bm-bg)] text-[var(--bm-text)]"
+      >
+        <AuthModal onClose={() => {}} />
+      </div>
+    );
+  }
 
   return (
     <div

@@ -76,6 +76,23 @@ export const useWorkbenchStore = create(
       setAuthModalOpen: (open) => set({ authModalOpen: open }),
       setNewProjectModalOpen: (open) => set({ newProjectModalOpen: open }),
       setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+      resetUserWorkspace: () =>
+        set({
+          openTabs: [WELCOME_TAB],
+          activeTabId: 'welcome',
+          builds: [],
+          activeBuildId: null,
+          buildFiles: [],
+          buildFolders: [],
+          selectedFolder: '',
+          buildMessages: [],
+          unsavedBuffers: {},
+          runtimeStatus: null,
+          pipelineJob: null,
+          pipelineEvents: [],
+          pipelineRunning: false,
+          pendingTerminalCommand: null,
+        }),
 
       openSidebar: (panel) =>
         set((s) => ({

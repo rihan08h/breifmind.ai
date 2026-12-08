@@ -110,6 +110,16 @@ export default function AgentPanel({ onSwitchProject }) {
   const gate = intel?.validation_gate || null;
   const developmentReady = Boolean(gate?.development_ready === true);
   const hasBuiltApp = wb.buildFiles.length > 0;
+  const previewHealthy = Boolean(
+    wb.runtimeStatus?.running &&
+      wb.runtimeStatus?.workspace_synced &&
+      wb.runtimeStatus?.preview_healthy &&
+      wb.runtimeStatus?.preview_health_status >= 200 &&
+      wb.runtimeStatus?.preview_health_status < 400
+  );
+  const applicationReady = Boolean(
+    developmentReady && hasBuiltApp && previewHealthy
+  );
   const activeModel = capabilities?.ai?.active_model || 'unconfigured';
 
   const awaitingUserConfirmation =
@@ -159,6 +169,7 @@ export default function AgentPanel({ onSwitchProject }) {
     setBusy(true);
     setError('');
     setLastSteps([]);
+    wb.setRuntimeStatus(null);
     try {
       if (approveFirst) {
         setBusyLabel('Confirming specification...');
@@ -203,6 +214,9 @@ export default function AgentPanel({ onSwitchProject }) {
       if (!res) {
         throw new Error('The build completed without returning its result.');
       }
+      if (!res.workspace_sync?.complete || !res.application_ready) {
+        throw new Error('The build did not complete workspace and preview verification.');
+      }
 
       if (res.project) upsertProject(res.project);
       await loadProjectIntelligence(activeProject.id);
@@ -210,8 +224,16 @@ export default function AgentPanel({ onSwitchProject }) {
 
       const resolvedBuildId = res.build?.id || targetBuild;
       if (resolvedBuildId) {
-        await wb.loadBuild(resolvedBuildId, activeProject.id);
+        const syncedBuild = await wb.loadBuild(resolvedBuildId, activeProject.id);
         if (useAppStore.getState().activeProjectId !== activeProject.id) return;
+        const syncedFiles = new Set(syncedBuild.files || []);
+        if (
+          !(res.build?.files || []).length ||
+          !(res.build.files || []).every((file) => syncedFiles.has(file))
+        ) {
+          wb.setRuntimeStatus(null);
+          throw new Error('The generated workspace files could not be synchronized to the editor.');
+        }
         if (res.runtime) {
           wb.setRuntimeStatus(res.runtime);
         }
@@ -287,6 +309,7 @@ export default function AgentPanel({ onSwitchProject }) {
       // 3. Built workspace exists -> modify source files & restart preview
       if (developmentReady && hasBuiltApp) {
         setBusyLabel('Updating your application...');
+        wb.setRuntimeStatus(null);
         const currentBuild = wb.builds.find((b) => b.id === wb.activeBuildId);
         const validBuildId =
           currentBuild && currentBuild.linked_project_id === activeProject.id
@@ -500,12 +523,14 @@ export default function AgentPanel({ onSwitchProject }) {
             <div className="flex items-center gap-2 text-[12px] font-medium text-emerald-400">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
               <span>
-                {hasBuiltApp
+                {applicationReady
                   ? 'Application ready — ask for any changes below'
-                  : 'Requirements confirmed and ready to build'}
+                  : hasBuiltApp
+                    ? 'Build generated; preview is not verified yet'
+                    : 'Requirements confirmed and ready to build'}
               </span>
             </div>
-            {!hasBuiltApp ? (
+            {!applicationReady ? (
               <button
                 type="button"
                 onClick={() => runAutonomousBuildFlow({ approveFirst: false })}
