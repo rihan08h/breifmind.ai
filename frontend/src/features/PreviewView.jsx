@@ -14,6 +14,7 @@ import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
   fetchBuildProcessStatusRemote,
   getBuildPreviewUrl,
+  issueBuildPreviewAccessRemote,
   startBuildProcessRemote,
   stopBuildProcessRemote,
 } from '../services/api';
@@ -40,7 +41,27 @@ export default function PreviewView({ buildId }) {
     if (!targetBuildId) return;
     fetchBuildProcessStatusRemote(targetBuildId)
       .then((res) => wb.setRuntimeStatus(res))
-      .catch(() => {});
+      .catch((err) => setError(err?.response?.data?.detail || err.message));
+  }, [targetBuildId]);
+
+  useEffect(() => {
+    if (!targetBuildId) return undefined;
+    let active = true;
+    const refreshPreviewAccess = () => {
+      issueBuildPreviewAccessRemote(targetBuildId)
+        .then(() => {
+          if (active) setError('');
+        })
+        .catch((err) => {
+          if (active) setError(err?.response?.data?.detail || err.message);
+        });
+    };
+    refreshPreviewAccess();
+    const interval = window.setInterval(refreshPreviewAccess, 240000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
   }, [targetBuildId]);
 
   const handleStart = async () => {
@@ -50,6 +71,7 @@ export default function PreviewView({ buildId }) {
     try {
       const res = await startBuildProcessRemote(targetBuildId);
       wb.setRuntimeStatus(res);
+      await issueBuildPreviewAccessRemote(targetBuildId);
       setReloadNonce((n) => n + 1);
     } catch (err) {
       setError(err?.response?.data?.detail || err.message);

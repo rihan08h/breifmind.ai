@@ -454,6 +454,15 @@ export function getBuildPreviewUrl(buildId) {
   return `${getBackendBaseUrl()}/api/agent/builds/${encodeURIComponent(buildId)}/preview/`;
 }
 
+export async function issueBuildPreviewAccessRemote(buildId) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/preview/access`,
+    {},
+    { withCredentials: true }
+  );
+  return res.data;
+}
+
 export function getBuildTerminalWsUrl(buildId) {
   const httpBase = getBackendBaseUrl();
   const wsBase = httpBase.replace(/^http/, 'ws');
