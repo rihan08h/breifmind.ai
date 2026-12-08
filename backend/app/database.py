@@ -15,15 +15,21 @@ DB_PATH = os.getenv('SQLITE_DB_PATH', str(DEFAULT_DB_PATH))
 
 
 def get_db_path() -> str:
+    configured_sqlite_path = os.getenv('SQLITE_DB_PATH', str(DEFAULT_DB_PATH))
+    if str(DB_PATH) != configured_sqlite_path:
+        return str(DB_PATH)
     return (
         os.getenv('BRIEFMIND_DB_PATH')
-        or os.getenv('SQLITE_DB_PATH')
+        or configured_sqlite_path
         or str(DB_PATH)
     )
 
 
 def get_database_url() -> str:
     """Return configured PostgreSQL / Supabase DATABASE_URL when valid and not overridden by a test DB_PATH."""
+    # BRIEFMIND_DB_PATH is an explicit SQLite override used for isolated tests and local tooling.
+    if os.getenv('BRIEFMIND_DB_PATH'):
+        return ''
     # If unit tests explicitly override DB_PATH away from the default file, stay on SQLite for test isolation.
     if str(DB_PATH) != str(os.getenv('SQLITE_DB_PATH', str(DEFAULT_DB_PATH))):
         return ''
