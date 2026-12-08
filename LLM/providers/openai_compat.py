@@ -34,7 +34,12 @@ class OpenAICompatibleProvider(BaseProvider):
                 provider=self.name,
                 status_code=503,
             ) from exc
-        return OpenAI(api_key=self._api_key, base_url=self._base_url, timeout=45.0)
+        return OpenAI(
+            api_key=self._api_key,
+            base_url=self._base_url,
+            timeout=25.0,
+            max_retries=0,
+        )
 
     def _build_messages(self, prompt: str, system_instruction: Optional[str]) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = []
@@ -131,4 +136,16 @@ class OpenAICompatibleProvider(BaseProvider):
                 model=model,
                 status_code=status,
                 retryable=retryable,
+            ) from exc
+
+    def list_models(self) -> list[str]:
+        client = self._client()
+        try:
+            items = client.models.list()
+            return sorted(getattr(m, 'id', '') for m in items.data if getattr(m, 'id', ''))
+        except Exception as exc:  # noqa: BLE001
+            raise ProviderError(
+                f'Model listing failed: {str(exc)[:200]}',
+                provider=self.name,
+                status_code=502,
             ) from exc

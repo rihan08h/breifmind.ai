@@ -29,13 +29,14 @@ class GeminiProvider(BaseProvider):
     def _client(self):
         try:
             from google import genai
+            from google.genai import types
         except ImportError as exc:
             raise ProviderError(
                 'google-genai SDK is not installed.',
                 provider=self.name,
                 status_code=503,
             ) from exc
-        return genai.Client(api_key=self._api_key)
+        return genai.Client(api_key=self._api_key, http_options=types.HttpOptions(timeout=25_000))
 
     def generate_text(
         self,

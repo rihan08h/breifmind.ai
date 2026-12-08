@@ -6,6 +6,13 @@
       "api_key_env": ["GEMINI_API_KEY", "LLM_API_KEY"],
       "model_override_env": "GEMINI_MODEL"
     },
+    "nvidia": {
+      "display_name": "NVIDIA NIM (Mistral Large 4, Kimi K3.1, Nemotron, GLM)",
+      "protocol": "openai_compatible",
+      "api_key_env": ["NVIDIA_API_KEY", "NVAPI_KEY"],
+      "base_url_env": "NVIDIA_BASE_URL",
+      "default_base_url": "https://integrate.api.nvidia.com/v1"
+    },
     "qwen": {
       "display_name": "Alibaba Qwen (DashScope)",
       "protocol": "openai_compatible",
@@ -46,6 +53,61 @@
       "cost_per_1m_input": 0.15,
       "cost_per_1m_output": 0.60,
       "context_window": 1000000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "nvidia-mistral-large-4",
+      "provider": "nvidia",
+      "model_name": "mistralai/mistral-large-4-1t-a52b",
+      "capabilities": ["review", "architecture", "frontend", "backend", "brief", "general"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.40,
+      "cost_per_1m_output": 1.20,
+      "context_window": 128000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "nvidia-kimi-k3-pro",
+      "provider": "nvidia",
+      "model_name": "moonshotai/kimi-k3.1-pro",
+      "capabilities": ["architecture", "frontend", "backend", "database", "testing", "general"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.30,
+      "cost_per_1m_output": 1.00,
+      "context_window": 128000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "nvidia-nemotron-ultra",
+      "provider": "nvidia",
+      "model_name": "nvidia/nemotron-3-ultra-550b-a55b",
+      "capabilities": ["repair", "architecture", "review", "backend"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.35,
+      "cost_per_1m_output": 1.10,
+      "context_window": 128000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "nvidia-nemotron-lightning",
+      "provider": "nvidia",
+      "model_name": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "capabilities": ["discovery", "brief", "architecture", "frontend", "backend", "review", "repair", "general"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.15,
+      "cost_per_1m_output": 0.45,
+      "context_window": 128000,
+      "supports_structured_output": true
+    },
+    {
+      "id": "nvidia-glm-flash",
+      "provider": "nvidia",
+      "model_name": "z-ai/glm-5.3-flash",
+      "capabilities": ["discovery", "frontend", "backend", "general"],
+      "complexity": "medium",
+      "cost_per_1m_input": 0.15,
+      "cost_per_1m_output": 0.45,
+      "context_window": 128000,
       "supports_structured_output": true
     },
     {
