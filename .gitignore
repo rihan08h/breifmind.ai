@@ -5,3 +5,5 @@ node_modules/
 dist/
 build/
 backend/generated_projects/
+generated_projects/
+_archive/
