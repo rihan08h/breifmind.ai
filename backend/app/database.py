@@ -193,6 +193,18 @@ def _connect_postgres(url: str) -> PostgresConnectionAdapter:
                 )
                 _PG_POOL_URL = clean_url
             raw_conn = _PG_POOL.getconn()
+            # Discard stale idle connections closed by Supabase pooler and reconnect cleanly
+            try:
+                if getattr(raw_conn, 'closed', 0) != 0:
+                    raise RuntimeError('closed')
+                with raw_conn.cursor() as probe_cur:
+                    probe_cur.execute('SELECT 1')
+            except Exception:
+                try:
+                    _PG_POOL.putconn(raw_conn, close=True)
+                except Exception:
+                    pass
+                raw_conn = _PG_POOL.getconn()
         return PostgresConnectionAdapter(raw_conn, pool=_PG_POOL)
     except ImportError as exc:
         raise RuntimeError(
