@@ -28,7 +28,7 @@ class OpenAICompatibleProvider(BaseProvider):
         return OpenAI(
             api_key=self._api_key,
             base_url=self._base_url,
-            timeout=12.0,
+            timeout=25.0,
             max_retries=0,
         )
 
