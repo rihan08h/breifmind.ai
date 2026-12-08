@@ -26,7 +26,7 @@ class ModelRouter:
         *,
         verify_model_catalog: bool = False,
         max_retries_per_model: int = 0,
-        request_timeout_seconds: float = 16.0,
+        request_timeout_seconds: float = 12.0,
         allowed_providers: Optional[set[str]] = None,
     ):
         self.registry = registry or ModelRegistry()
@@ -133,7 +133,8 @@ class ModelRouter:
             if max_retries is None
             else max(0, min(max_retries, 3))
         )
-        for spec, _score in candidates:
+        # Cap failover chain to the top 3 fastest healthy models so total request time stays well under proxy timeouts
+        for spec, _score in candidates[:3]:
             try:
                 provider = self.registry.build_provider(spec.provider)
             except Exception as exc:  # noqa: BLE001
@@ -231,6 +232,7 @@ class ModelRouter:
         system_instruction: Optional[str] = None,
         temperature: float = 0.2,
         max_output_tokens: int = 8192,
+        prefer_low_cost: bool = False,
         preferred_model_id: Optional[str] = None,
         max_retries: Optional[int] = None,
     ) -> LLMResponse:
@@ -238,6 +240,7 @@ class ModelRouter:
             task=task,
             complexity=complexity,
             require_structured=True,
+            prefer_low_cost=prefer_low_cost,
             preferred_model_id=preferred_model_id,
         )
         if not candidates:
