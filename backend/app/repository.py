@@ -41,10 +41,25 @@ def _to_summary(project: ProjectRecord) -> ProjectSummary:
     )
 
 
-def list_projects(db: sqlite3.Connection) -> List[ProjectSummary]:
-    rows = db.execute(
-        'SELECT payload_json FROM projects ORDER BY updated_at DESC'
-    ).fetchall()
+def list_projects(
+    db: sqlite3.Connection,
+    *,
+    user_id: Optional[str] = None,
+) -> List[ProjectSummary]:
+    if user_id:
+        rows = db.execute(
+            """
+            SELECT p.payload_json FROM projects p
+            JOIN project_members m ON m.project_id = p.id
+            WHERE m.user_id = ?
+            ORDER BY p.updated_at DESC
+            """,
+            (user_id,),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            'SELECT payload_json FROM projects ORDER BY updated_at DESC'
+        ).fetchall()
     summaries: List[ProjectSummary] = []
     for row in rows:
         record = ProjectRecord.model_validate_json(row['payload_json'])
@@ -89,6 +104,22 @@ def save_project(db: sqlite3.Connection, project: ProjectRecord) -> ProjectRecor
 
 
 def delete_project(db: sqlite3.Connection, project_id: str) -> bool:
+    build_ids = [
+        row['id']
+        for row in db.execute(
+            'SELECT id FROM agent_builds WHERE linked_project_id = ?',
+            (project_id,),
+        ).fetchall()
+    ]
+    for build_id in build_ids:
+        db.execute('DELETE FROM workspace_files WHERE build_id = ?', (build_id,))
+        db.execute('DELETE FROM workspace_snapshots WHERE build_id = ?', (build_id,))
+    db.execute('DELETE FROM artifacts WHERE project_id = ?', (project_id,))
+    db.execute('DELETE FROM agent_tasks WHERE project_id = ?', (project_id,))
+    db.execute('DELETE FROM requirement_reviews WHERE project_id = ?', (project_id,))
+    db.execute('DELETE FROM brief_versions WHERE project_id = ?', (project_id,))
+    db.execute('DELETE FROM project_members WHERE project_id = ?', (project_id,))
+    db.execute('DELETE FROM agent_builds WHERE linked_project_id = ?', (project_id,))
     cur = db.execute('DELETE FROM projects WHERE id = ?', (project_id,))
     db.execute('DELETE FROM agent_conversations WHERE project_id = ?', (project_id,))
     db.commit()

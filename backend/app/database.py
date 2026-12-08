@@ -130,6 +130,8 @@ def _normalize_postgres_url(url: str) -> str:
 _PG_POOL: Any = None
 _PG_POOL_URL: str = ''
 _PG_POOL_LOCK = threading.Lock()
+_SCHEMA_INIT_LOCK = threading.Lock()
+_INITIALIZED_DATABASES: set[str] = set()
 
 
 class PostgresConnectionAdapter:
@@ -270,6 +272,35 @@ def init_db() -> None:
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                refresh_token_hash TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT,
+                rotated_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id ON auth_sessions(user_id)'
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS terminal_tickets (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                build_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS project_members (
                 project_id TEXT NOT NULL,
                 user_id TEXT NOT NULL,
@@ -350,4 +381,25 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS workspace_files (
+                build_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                content_base64 TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (build_id, file_path)
+            )
+            """
+        )
         conn.commit()
+    _INITIALIZED_DATABASES.add(get_database_url() or get_db_path())
+
+
+def ensure_db_initialized() -> None:
+    target = get_database_url() or get_db_path()
+    if target in _INITIALIZED_DATABASES:
+        return
+    with _SCHEMA_INIT_LOCK:
+        if target not in _INITIALIZED_DATABASES:
+            init_db()
