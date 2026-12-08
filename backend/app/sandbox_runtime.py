@@ -7,6 +7,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -20,6 +21,10 @@ from typing import Any, Optional
 from .agent_orchestrator import build_safe_subprocess_env
 from .coding_agent import AgentWorkspace
 from .repository import now_iso
+
+logger = logging.getLogger(__name__)
+
+E2B_WORKSPACE_PATH = '/home/user/workspace'
 
 
 def _allow_unsafe_local_dev_runtime() -> bool:
@@ -41,18 +46,164 @@ def _docker_daemon_ready() -> bool:
         return False
 
 
+def _e2b_configured() -> bool:
+    return bool(os.getenv('E2B_API_KEY', '').strip())
+
+
 def runtime_isolation_status() -> dict[str, Any]:
     docker_ok = _docker_daemon_ready()
+    e2b_configured = _e2b_configured()
     local_opt_in = _allow_unsafe_local_dev_runtime()
-    mode = 'docker_sandbox' if docker_ok else ('local_dev_opt_in' if local_opt_in else 'disabled')
+    mode = (
+        'e2b_sandbox'
+        if e2b_configured
+        else ('docker_sandbox' if docker_ok else ('local_dev_opt_in' if local_opt_in else 'disabled'))
+    )
     return {
         'mode': mode,
-        'isolated': docker_ok,
+        'isolated': docker_ok or e2b_configured,
         'docker_ready': docker_ok,
+        'e2b_configured': e2b_configured,
         'unsafe_local_dev_enabled': local_opt_in,
-        'terminal_available': docker_ok or local_opt_in,
-        'preview_available': docker_ok or local_opt_in,
+        'terminal_available': e2b_configured or docker_ok or local_opt_in,
+        'preview_available': e2b_configured or docker_ok or local_opt_in,
     }
+
+
+def _upload_workspace_to_e2b(sandbox: Any, workspace_root: Path) -> None:
+    excluded_dirs = {'.git', '.venv', 'venv', 'node_modules', '__pycache__'}
+    files = []
+    for current, dirs, names in os.walk(workspace_root, followlinks=False):
+        current_path = Path(current)
+        dirs[:] = [
+            name for name in dirs
+            if name not in excluded_dirs and not (current_path / name).is_symlink()
+        ]
+        for name in names:
+            path = current_path / name
+            lower_name = name.lower()
+            if (
+                path.is_symlink()
+                or lower_name == '.env'
+                or lower_name.startswith('.env.')
+                or lower_name in ('.npmrc', '.netrc', 'id_rsa', 'id_ed25519')
+                or lower_name.endswith(('.pem', '.key'))
+            ):
+                continue
+            files.append({
+                'path': f'{E2B_WORKSPACE_PATH}/{path.relative_to(workspace_root).as_posix()}',
+                'data': path.read_bytes(),
+            })
+
+    sandbox.commands.run(f'mkdir -p {E2B_WORKSPACE_PATH}')
+    if files:
+        sandbox.files.write_files(files)
+
+
+async def _run_e2b_terminal(websocket, build_id: str, workspace: AgentWorkspace) -> None:
+    try:
+        from e2b import PtySize, Sandbox
+    except ImportError:
+        await websocket.send_text('\x1b[31mE2B is configured, but its SDK is not installed. Install backend requirements and reconnect.\x1b[0m\r\n')
+        await websocket.close(code=1011, reason='E2B SDK is unavailable.')
+        logger.exception('E2B_API_KEY is set but the E2B SDK is unavailable.')
+        return
+
+    await websocket.send_text('\x1b[36mStarting isolated E2B terminal...\x1b[0m\r\n')
+    try:
+        def create_session():
+            sandbox = Sandbox.create(
+                timeout=3600,
+                metadata={'build_id': build_id},
+                network={
+                    'allow_public_traffic': False,
+                    'expose_localhost_ports': False,
+                },
+            )
+            try:
+                _upload_workspace_to_e2b(sandbox, workspace.root)
+                terminal = sandbox.pty.create(
+                    PtySize(rows=24, cols=80),
+                    cwd=E2B_WORKSPACE_PATH,
+                    envs={'TERM': 'xterm-256color'},
+                    timeout=0,
+                )
+                return sandbox, terminal
+            except Exception:
+                try:
+                    sandbox.kill()
+                except Exception:
+                    logger.exception('Unable to stop E2B sandbox after terminal startup failed.')
+                raise
+
+        sandbox, terminal = await asyncio.to_thread(create_session)
+    except Exception as exc:
+        logger.exception('Unable to start E2B sandbox for build %s.', build_id)
+        await websocket.send_text(f'\x1b[31mUnable to start E2B sandbox: {exc}\x1b[0m\r\n')
+        await websocket.close(code=1011, reason='Unable to start E2B sandbox.')
+        return
+
+    loop = asyncio.get_running_loop()
+    output_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+    def stream_terminal() -> None:
+        def enqueue_output(data: bytes) -> None:
+            text = data.decode('utf-8', errors='replace')
+            loop.call_soon_threadsafe(output_queue.put_nowait, text)
+
+        try:
+            terminal.wait(on_pty=enqueue_output)
+        finally:
+            loop.call_soon_threadsafe(output_queue.put_nowait, None)
+
+    terminal_task = asyncio.create_task(asyncio.to_thread(stream_terminal))
+    receive_task = asyncio.create_task(websocket.receive_text())
+    output_task = asyncio.create_task(output_queue.get())
+    await websocket.send_text(
+        f'\x1b[36mBriefMind E2B Isolated Terminal — {build_id}\x1b[0m\r\n'
+        f'\x1b[90mWorkspace uploaded to {E2B_WORKSPACE_PATH} in an isolated cloud sandbox.\x1b[0m\r\n'
+    )
+
+    try:
+        while True:
+            done, _ = await asyncio.wait(
+                {receive_task, output_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if output_task in done:
+                output = output_task.result()
+                if output is None:
+                    break
+                await websocket.send_text(output)
+                output_task = asyncio.create_task(output_queue.get())
+            if receive_task in done:
+                chunk = receive_task.result()
+                await asyncio.to_thread(
+                    sandbox.pty.send_stdin,
+                    terminal.pid,
+                    chunk.encode('utf-8'),
+                )
+                receive_task = asyncio.create_task(websocket.receive_text())
+            if terminal_task.done() and output_queue.empty():
+                break
+        await terminal_task
+    except Exception as exc:
+        logger.exception('E2B terminal session failed for build %s.', build_id)
+        await websocket.send_text(f'\x1b[31mE2B terminal error: {exc}\x1b[0m\r\n')
+    finally:
+        for task in (receive_task, output_task):
+            if not task.done():
+                task.cancel()
+        if not terminal_task.done():
+            try:
+                await asyncio.to_thread(sandbox.pty.kill, terminal.pid)
+            except Exception:
+                logger.exception('Unable to stop E2B terminal process for build %s.', build_id)
+        try:
+            await asyncio.to_thread(sandbox.kill)
+        except Exception as exc:
+            logger.exception('Unable to stop E2B sandbox for build %s.', build_id)
+            await websocket.send_text(f'\x1b[31mUnable to stop E2B sandbox: {exc}\x1b[0m\r\n')
 
 
 def _find_free_port() -> int:
@@ -135,20 +286,25 @@ class ManagedProcess:
     port: int
     mode: str
     command: list[str]
-    process: subprocess.Popen[str]
+    process: Optional[subprocess.Popen[str]]
     started_at: str = field(default_factory=now_iso)
     logs: deque[str] = field(default_factory=lambda: deque(maxlen=250))
+    remote_sandbox: Any = None
+    remote_host: Optional[str] = None
+    remote_token: Optional[str] = None
 
     @property
     def running(self) -> bool:
-        return self.process.poll() is None
+        if self.remote_sandbox is not None:
+            return True
+        return self.process is not None and self.process.poll() is None
 
     def status_dict(self) -> dict[str, Any]:
         return {
             'build_id': self.build_id,
             'running': self.running,
-            'pid': self.process.pid if self.running else None,
-            'exit_code': self.process.poll(),
+            'pid': self.process.pid if self.process and self.running else None,
+            'exit_code': self.process.poll() if self.process else None,
             'port': self.port,
             'mode': self.mode,
             'preview_url': f'/api/agent/builds/{self.build_id}/preview/',
@@ -170,7 +326,10 @@ class SandboxProcessSupervisor:
             return self._build_locks.setdefault(build_id, threading.RLock())
 
     def _pump_logs(self, managed: ManagedProcess) -> None:
-        stream = managed.process.stdout
+        process = managed.process
+        if process is None:
+            return
+        stream = process.stdout
         if not stream:
             return
         try:
@@ -205,19 +364,38 @@ class SandboxProcessSupervisor:
                 return managed.port
             return None
 
+    def get_preview_target(self, build_id: str) -> Optional[str]:
+        with self._lock:
+            managed = self._procs.get(build_id)
+            if not managed or not managed.running:
+                return None
+            if managed.remote_host:
+                return f'https://{managed.remote_host}'
+            return f'http://127.0.0.1:{managed.port}'
+
+    def get_preview_headers(self, build_id: str) -> dict[str, str]:
+        with self._lock:
+            managed = self._procs.get(build_id)
+            if managed and managed.remote_token:
+                return {'e2b-traffic-access-token': managed.remote_token}
+            return {}
+
     def start(self, build_id: str) -> dict[str, Any]:
         with self._build_lock(build_id):
             iso = runtime_isolation_status()
             if not iso['preview_available']:
                 raise RuntimeError(
-                    'Isolated preview runtime is unavailable: Docker daemon is not running and '
-                    'ALLOW_UNSAFE_LOCAL_DEV_RUNTIME is disabled. Start Docker Desktop or explicitly opt in for local development.'
+                    'Isolated preview runtime is unavailable: configure E2B_API_KEY, start Docker Desktop, '
+                    'or explicitly opt in with ALLOW_UNSAFE_LOCAL_DEV_RUNTIME for local development.'
                 )
             workspace = AgentWorkspace(build_id)
             with self._lock:
                 existing = self._procs.get(build_id)
                 if existing and existing.running:
                     return existing.status_dict()
+
+            if iso.get('e2b_configured'):
+                return self._start_e2b_preview(build_id, workspace)
 
             port = _find_free_port()
             cmd, mode = _detect_preview_command(workspace.root, port)
@@ -265,11 +443,68 @@ class SandboxProcessSupervisor:
 
             return managed.status_dict()
 
+    def _start_e2b_preview(self, build_id: str, workspace: AgentWorkspace) -> dict[str, Any]:
+        try:
+            from e2b import Sandbox
+        except ImportError as exc:
+            raise RuntimeError(
+                'E2B is configured, but its SDK is not installed. Install backend requirements.'
+            ) from exc
+
+        sandbox = None
+        try:
+            sandbox = Sandbox.create(
+                timeout=3600,
+                metadata={'build_id': build_id, 'purpose': 'preview'},
+                network={
+                    'allow_public_traffic': False,
+                    'expose_localhost_ports': False,
+                },
+            )
+            _upload_workspace_to_e2b(sandbox, workspace.root)
+            _, mode = _detect_preview_command(workspace.root, 5173)
+            port = 5173 if mode.startswith('vite') else 8000
+            if mode.startswith('vite'):
+                script = 'dev' if mode == 'vite-hmr' else 'preview'
+                command = (
+                    'npm install --no-audit --no-fund && '
+                    f'npm run {script} -- --host 0.0.0.0 --port {port}'
+                )
+            else:
+                command = f'python3 -m http.server {port} --bind 0.0.0.0'
+            sandbox.commands.run(command, cwd=E2B_WORKSPACE_PATH, background=True)
+            remote_host = sandbox.get_host(port)
+            managed = ManagedProcess(
+                build_id=build_id,
+                port=port,
+                mode=f'e2b_{mode}',
+                command=[command],
+                process=None,
+                remote_sandbox=sandbox,
+                remote_host=remote_host,
+                remote_token=sandbox.traffic_access_token,
+            )
+            with self._lock:
+                self._procs[build_id] = managed
+            return managed.status_dict()
+        except Exception as exc:
+            if sandbox is not None:
+                try:
+                    sandbox.kill()
+                except Exception:
+                    logger.exception('Unable to stop E2B preview sandbox after startup failed.')
+            logger.exception('Unable to start E2B preview for build %s.', build_id)
+            raise RuntimeError(f'Unable to start E2B preview: {exc}') from exc
+
     def stop(self, build_id: str) -> dict[str, Any]:
         with self._build_lock(build_id):
             with self._lock:
                 managed = self._procs.get(build_id)
-            if managed and managed.running:
+            if managed and managed.remote_sandbox is not None:
+                managed.remote_sandbox.kill()
+                managed.remote_sandbox = None
+                managed.remote_token = None
+            elif managed and managed.process and managed.running:
                 managed.process.terminate()
                 try:
                     managed.process.wait(timeout=5)
@@ -308,10 +543,29 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
         try:
             from .security import decode_token
 
-            decode_token(token, expected_type='access')
+            token_payload = decode_token(token, expected_type='access')
         except Exception:
             await websocket.close(code=4401, reason='Invalid or expired token.')
             return
+        from .database import get_connection
+        from .repository import agent_build_access_allowed, get_agent_build
+
+        db = get_connection()
+        try:
+            user_id = token_payload.get('sub')
+            if not isinstance(user_id, str):
+                await websocket.close(code=4403, reason='Build access denied.')
+                return
+            user = db.execute('SELECT id FROM users WHERE id = ?', (user_id,)).fetchone()
+            build = get_agent_build(db, build_id)
+            if not user or not build:
+                await websocket.close(code=4403, reason='Build access denied.')
+                return
+            if not agent_build_access_allowed(db, build, user_id):
+                await websocket.close(code=4403, reason='Build access denied.')
+                return
+        finally:
+            db.close()
 
     workspace = AgentWorkspace(build_id)
     env = build_safe_subprocess_env({'TERM': 'xterm-256color'})
@@ -321,11 +575,15 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
     if not iso['terminal_available']:
         await websocket.send_text(
             '\x1b[33m[Runtime Isolation Blocker]\x1b[0m\r\n'
-            'Interactive terminal execution is disabled because no hardened Docker sandbox daemon is running.\r\n'
+            'Interactive terminal execution is disabled because no E2B or hardened Docker sandbox is available.\r\n'
             'BriefMind refuses to fall back silently to an unrestricted host shell.\r\n'
-            'Start Docker Desktop (recommended) or explicitly set ALLOW_UNSAFE_LOCAL_DEV_RUNTIME=true in backend/.env for local-only development.\r\n'
+            'Configure E2B_API_KEY, start Docker Desktop, or explicitly set ALLOW_UNSAFE_LOCAL_DEV_RUNTIME=true for local-only development.\r\n'
         )
         await websocket.close(code=1008)
+        return
+
+    if iso.get('e2b_configured'):
+        await _run_e2b_terminal(websocket, build_id, workspace)
         return
 
     if iso['docker_ready']:
