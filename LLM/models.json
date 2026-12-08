@@ -44,6 +44,18 @@
   },
   "models": [
     {
+      "id": "gemini-flash-lite",
+      "provider": "gemini",
+      "model_name": "gemini-3.5-flash-lite",
+      "use_provider_override": false,
+      "capabilities": ["discovery", "brief", "architecture", "frontend", "backend", "review", "repair", "general"],
+      "complexity": "medium",
+      "cost_per_1m_input": 0.05,
+      "cost_per_1m_output": 0.15,
+      "context_window": 1000000,
+      "supports_structured_output": true
+    },
+    {
       "id": "gemini-primary",
       "provider": "gemini",
       "model_name": "gemini-3.7-flash",

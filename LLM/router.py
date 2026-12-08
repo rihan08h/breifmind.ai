@@ -24,9 +24,9 @@ class ModelRouter:
         registry: Optional[ModelRegistry] = None,
         health: Optional[HealthTracker] = None,
         *,
-        verify_model_catalog: bool = True,
-        max_retries_per_model: int = 1,
-        request_timeout_seconds: float = 30.0,
+        verify_model_catalog: bool = False,
+        max_retries_per_model: int = 0,
+        request_timeout_seconds: float = 16.0,
         allowed_providers: Optional[set[str]] = None,
     ):
         self.registry = registry or ModelRegistry()
