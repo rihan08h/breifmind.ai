@@ -17,10 +17,16 @@ services:
           property: connectionString
       - key: GEMINI_API_KEY
         sync: false
+      - key: NVIDIA_API_KEY
+        sync: false
       - key: E2B_API_KEY
+        sync: false
+      - key: PREVIEW_BASE_DOMAIN
         sync: false
       - key: AUTH_REQUIRED
         value: "true"
+      - key: ENVIRONMENT
+        value: production
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: CORS_ORIGINS
@@ -43,6 +49,8 @@ services:
           type: redis
           property: connectionString
       - key: GEMINI_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY
         sync: false
 
   - type: redis
