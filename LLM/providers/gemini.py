@@ -25,7 +25,7 @@ class GeminiProvider(BaseProvider):
                 provider=self.name,
                 status_code=503,
             ) from exc
-        return genai.Client(api_key=self._api_key, http_options=types.HttpOptions(timeout=14_000))
+        return genai.Client(api_key=self._api_key, http_options=types.HttpOptions(timeout=10_000))
 
     def list_models(self) -> list[str]:
         client = self._client()
