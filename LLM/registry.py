@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import threading
 import time
@@ -136,6 +136,15 @@ class ModelRegistry:
                     use_provider_override=bool(item.get('use_provider_override', False)),
                 )
             )
+        gemini = next((m for m in models if m.id == 'gemini-primary'), None)
+        if gemini:
+            known_names = {m.model_name for m in models if m.provider == 'gemini'}
+            for raw_name in os.getenv('GEMINI_FALLBACK_MODELS', '').split(','):
+                name = raw_name.strip().removeprefix('models/')
+                if name and name not in known_names:
+                    models.append(replace(gemini, id=f'gemini:{name}', model_name=name,
+                                          use_provider_override=False))
+                    known_names.add(name)
         self.models = models
 
     def is_model_configured(self, spec: ModelSpec) -> bool:

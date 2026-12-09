@@ -1,3 +1,5 @@
+from dataclasses import replace
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -240,6 +242,38 @@ class StructuredResponseTests(unittest.TestCase):
         schema = format_arg['json_schema']['schema']
         self.assertEqual(schema['required'], ['value'])
         self.assertFalse(schema['additionalProperties'])
+
+    def test_registry_includes_explicit_gemini_fallback_once(self):
+        with patch.dict(os.environ, {'GEMINI_FALLBACK_MODELS': 'models/backup,backup,,'}):
+            models = ModelRegistry().models
+        self.assertEqual([m.id for m in models if m.model_name == 'backup'], ['gemini:backup'])
+
+    def test_clarification_reaches_third_endpoint_after_two_timeouts(self):
+        router, first, second = self._router()
+        alias = replace(first, id='alias')
+        third = replace(first, id='third', model_name='another-model')
+        router.rank_candidates.return_value = [(m, 1) for m in (first, alias, third, second)]
+        elapsed = 0.0
+        calls = []
+
+        def generate(*, model, timeout_seconds, **kwargs):
+            nonlocal elapsed
+            calls.append(model)
+            if model != third.model_name:
+                elapsed += timeout_seconds
+                raise ProviderError('timed out', status_code=504, retryable=True)
+            self.assertGreater(timeout_seconds, 0)
+            self.assertLessEqual(elapsed + timeout_seconds, 16.001)
+            return LLMResponse(text='{"target_requirement_resolved":true}',
+                               provider=third.provider, model=model, latency_ms=1)
+
+        router.registry.build_provider = Mock(return_value=Mock(generate_structured=generate))
+        with patch('LLM.router.time.monotonic', side_effect=lambda: elapsed):
+            result = router.generate_structured(prompt='payment terms',
+                                                response_model=ai_interface.InterviewAnalysisDraft,
+                                                task='clarification', max_retries=0)
+        self.assertEqual(calls, [first.model_name, second.model_name, third.model_name])
+        self.assertTrue(result.parsed.target_requirement_resolved)
 
     def test_router_repairs_once_without_losing_original_prompt(self):
         router, primary, fallback = self._router()

@@ -250,16 +250,19 @@ class ModelRouter:
         last_provider_error: Optional[ProviderError] = None
         last_validation_error: Optional[StructuredOutputError] = None
         repair_available = True
-        selected = candidates[:1]
-        if candidates:
-            alternate_provider = next(
-                (item for item in candidates[1:] if item[0].provider != candidates[0][0].provider),
-                None,
-            )
-            if alternate_provider is not None:
-                selected.append(alternate_provider)
-            elif len(candidates) > 1:
-                selected.append(candidates[1])
+        # Keep the first cross-provider fallback, then try the remaining ranked
+        # endpoints while time remains. An alias of the same model is not a fallback.
+        selected = []
+        seen_endpoints = set()
+        for spec, score in candidates:
+            endpoint = (spec.provider, spec.model_name)
+            if endpoint not in seen_endpoints:
+                selected.append((spec, score))
+                seen_endpoints.add(endpoint)
+        for index, (spec, _) in enumerate(selected[1:], start=1):
+            if spec.provider != selected[0][0].provider:
+                selected.insert(1, selected.pop(index))
+                break
         retry_limit = (
             self.max_retries_per_model
             if max_retries is None
@@ -292,8 +295,14 @@ class ModelRouter:
             return response
 
         for candidate_index, (spec, _score) in enumerate(selected):
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 break
+            # Reserve time for up to two further endpoints. A fast rejection
+            # returns the unused budget to the remaining candidates.
+            slots = min(3, len(selected) - candidate_index)
+            model_deadline = now + (deadline - now) / slots
+            model_validation_error = None
             try:
                 provider = self.registry.build_provider(spec.provider)
             except Exception as exc:  # noqa: BLE001
@@ -314,27 +323,18 @@ class ModelRouter:
                     if is_repair and not repair_available:
                         break
                     if is_repair:
-                        if last_validation_error is None:
+                        if model_validation_error is None:
                             break
                         repair_available = False
-                        input_prompt = self._repair_prompt(prompt, last_validation_error)
+                        input_prompt = self._repair_prompt(prompt, model_validation_error)
                     else:
                         input_prompt = prompt
 
                     for attempt in range(retry_limit + 1):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
+                        remaining = model_deadline - time.monotonic()
+                        if remaining < 0.1:
                             break
-                        remaining_model_calls = len(selected) - candidate_index
-                        remaining_retry_calls = retry_limit - attempt
-                        timeout_seconds = max(
-                            0.1,
-                            remaining / max(
-                                1,
-                                remaining_model_calls * (retry_limit + 1)
-                                - remaining_retry_calls,
-                            ),
-                        )
+                        timeout_seconds = max(0.1, remaining / (retry_limit - attempt + 1))
                         token_budget = min(
                             max_output_tokens,
                             _TASK_OUTPUT_TOKEN_BUDGETS.get(task, max_output_tokens),
@@ -367,7 +367,7 @@ class ModelRouter:
                             )
                             exc.provider = spec.provider
                             exc.model = spec.model_name
-                            last_validation_error = exc
+                            model_validation_error = last_validation_error = exc
                             break
                         except Exception as exc:  # noqa: BLE001
                             error = self._provider_error(exc, spec)
@@ -377,14 +377,14 @@ class ModelRouter:
                                 break
                             delay = min(
                                 self._backoff_delay(attempt),
-                                max(0.0, deadline - time.monotonic()),
+                                max(0.0, model_deadline - time.monotonic()),
                             )
                             if delay:
                                 time.sleep(delay)
                             continue
                         break
 
-                    if not is_repair and last_validation_error is not None:
+                    if not is_repair and model_validation_error is not None:
                         continue
                     break
 
