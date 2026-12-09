@@ -68,8 +68,12 @@ class ModelRouter:
         if isinstance(error, ProviderError):
             return error
         status_code, retryable = classify_provider_error(error)
+        detail = str(error).strip() or type(error).__name__
+        if isinstance(error, TimeoutError):
+            status_code, retryable = 504, True
+            detail = str(error).strip() or 'Model request timed out.'
         return ProviderError(
-            str(error).splitlines()[0][:240],
+            detail.splitlines()[0][:240],
             provider=spec.provider,
             model=spec.model_name,
             status_code=status_code,
