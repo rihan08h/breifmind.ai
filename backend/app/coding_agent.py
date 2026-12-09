@@ -34,7 +34,7 @@ You are BriefMind Code Builder, an agentic software engineer integrated into Bri
 Build and modify complete, runnable web applications from the user's requests and verified BriefMind project briefs.
 
 You have access to:
-1. Code Workspace tools (`list_project_files`, `read_project_file`, `write_project_file`, `write_multiple_project_files`, `delete_project_file`, `search_project_files`) scoped to this generated project. Prefer `write_multiple_project_files` when scaffolding or updating multiple files at once so the entire project writes in a single fast step.
+1. Code Workspace tools (`list_project_files`, `read_project_file`, `write_project_file`, `delete_project_file`, `search_project_files`) scoped to this generated project. Publish each complete file immediately using write_project_file. Start with the entry page when scaffolding.
 2. BriefMind Intelligence MCP tools (`list_briefmind_projects`, `get_project_context`, `get_brief_sections`, `search_project_knowledge`) to read verified requirements, user roles, workflows, data entities, and 12-section Engineering Briefs.
 
 WORKFLOW RULES:
@@ -227,21 +227,20 @@ class AgentWorkspace:
             raise CodeAgentError('File path is outside the project workspace.') from exc
         return target
 
+    @staticmethod
+    def visible_file(path: PurePosixPath) -> bool:
+        name = path.name.lower()
+        return (
+            not path.is_absolute() and '..' not in path.parts
+            and not any(part in {'.git', '.venv', '__pycache__', 'node_modules', 'dist', '.next'} for part in path.parts)
+            and name not in {'.env', '.npmrc', '.netrc', 'id_rsa', 'id_ed25519'}
+            and not name.startswith('.env.') and not name.endswith(('.pem', '.key'))
+        )
+
     def _all_file_paths(self) -> list[str]:
         files = []
-        skip_dirs = {'node_modules', '.git', '__pycache__', '.venv', 'dist', '.next'}
         for path in self.root.rglob('*'):
-            if any(part in skip_dirs for part in path.relative_to(self.root).parts):
-                continue
-            if path.is_symlink() or not path.is_file():
-                continue
-            lower_name = path.name.lower()
-            if (
-                lower_name == '.env'
-                or lower_name.startswith('.env.')
-                or lower_name in ('.npmrc', '.netrc', 'id_rsa', 'id_ed25519')
-                or lower_name.endswith(('.pem', '.key'))
-            ):
+            if path.is_symlink() or not path.is_file() or not self.visible_file(path.relative_to(self.root)):
                 continue
             try:
                 path.resolve().relative_to(self.root)
@@ -392,6 +391,7 @@ async def _invoke_agent(
     workspace: AgentWorkspace,
     message: str,
     history: list[dict[str, str]],
+    task: str = 'coding',
 ) -> dict[str, Any] | str:
     from .inprocess_mcp_tools import build_intelligence_tools, build_workspace_tools
 
@@ -405,6 +405,8 @@ async def _invoke_agent(
         )
 
     ws_tools, ws_map = build_workspace_tools(workspace)
+    # A batch tool call cannot execute until the last file's arguments have arrived.
+    ws_tools = [tool for tool in ws_tools if tool.name != 'write_multiple_project_files']
     intel_tools, intel_map = build_intelligence_tools(
         default_project_id=linked_project_id,
         mode='readonly',
@@ -418,6 +420,7 @@ async def _invoke_agent(
             history=history,
             recursion_limit=48,
             temperature=0.2,
+            task=task,
         )
     except AIServiceError as exc:
         raise CodeAgentError(str(exc)) from exc
@@ -428,6 +431,7 @@ async def answer_with_agent_async(
     project_id: str | None = None,
     history: list[dict[str, str]] | None = None,
     linked_project_id: str | None = None,
+    task: str = 'coding',
 ) -> dict[str, Any]:
     clean_message = (message or '').strip()
     if not clean_message or len(clean_message) > MAX_MESSAGE_LENGTH:
@@ -438,11 +442,16 @@ async def answer_with_agent_async(
         linked_project_id=linked_project_id,
         persist=True,
     )
-    raw_result = await _invoke_agent(
-        workspace,
-        clean_message,
-        _format_history_input(history),
-    )
+    formatted_history = _format_history_input(history)
+    if task == 'coding':
+        raw_result = await _invoke_agent(workspace, clean_message, formatted_history)
+    else:
+        raw_result = await _invoke_agent(
+            workspace,
+            clean_message,
+            formatted_history,
+            task=task,
+        )
     if isinstance(raw_result, str):
         answer = raw_result
         tool_trace: list[dict[str, Any]] = []
