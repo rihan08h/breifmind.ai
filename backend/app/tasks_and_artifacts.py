@@ -1,6 +1,7 @@
 """Persistent Agent Manager Tasks, Versioned Artifacts, and Real Workspace Diff/Changes."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import difflib
 import json
 import sqlite3
@@ -43,6 +44,33 @@ ArtifactKind = Literal[
 # Persistent Agent Tasks
 # --------------------------------------------------------------------------- #
 
+ACTIVE_BUILD_STATUSES = ('QUEUED', 'PLANNING', 'RUNNING', 'BUILDING', 'TESTING', 'REPAIRING')
+
+
+def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace('Z', '+00:00'))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def get_agent_task_by_idempotency_key(
+    db: sqlite3.Connection,
+    idempotency_key: str,
+) -> Optional[dict[str, Any]]:
+    clean = (idempotency_key or '').strip()
+    if not clean:
+        return None
+    row = db.execute(
+        'SELECT * FROM agent_tasks WHERE idempotency_key = ?',
+        (clean,),
+    ).fetchone()
+    return _row_to_task(row) if row else None
+
+
 def create_agent_task(
     db: sqlite3.Connection,
     *,
@@ -53,43 +81,76 @@ def create_agent_task(
     model_preference: str = 'auto',
     prompt: str = '',
     created_by: str = 'workspace-user',
+    idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
+    clean_idem = (idempotency_key or '').strip() or None
+    if clean_idem:
+        existing = get_agent_task_by_idempotency_key(db, clean_idem)
+        if existing:
+            return existing
+
     task_id = f'task-{uuid.uuid4().hex[:10]}'
     ts = now_iso()
     status: TaskStatus = 'PLANNING' if mode == 'planning' else 'QUEUED'
     payload = {
         'prompt': prompt.strip(),
-        'events': [{'stage': status, 'message': 'Task created', 'timestamp': ts}],
+        'stage_code': 'accepted',
+        'stage_label': 'Build request accepted',
+        'model_used': None,
+        'provider': None,
+        'file_count': 0,
+        'attempts': 1,
+        'heartbeat_at': ts,
+        'started_at': ts,
+        'completed_at': None,
+        'events': [{'stage': status, 'stage_code': 'accepted', 'message': 'Task accepted', 'timestamp': ts}],
         'error': None,
     }
-    db.execute(
-        """
-        INSERT INTO agent_tasks
-            (id, project_id, build_id, title, mode, model_preference, status,
-             plan_artifact_id, payload_json, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            task_id,
-            project_id,
-            build_id,
-            title.strip() or 'Untitled agent task',
-            mode,
-            model_preference or 'auto',
-            status,
-            None,
-            json.dumps(payload, ensure_ascii=False),
-            created_by,
-            ts,
-            ts,
-        ),
-    )
-    db.commit()
+    try:
+        db.execute(
+            """
+            INSERT INTO agent_tasks
+                (id, project_id, build_id, title, mode, model_preference, status,
+                 plan_artifact_id, idempotency_key, payload_json, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                project_id,
+                build_id,
+                title.strip() or 'Untitled agent task',
+                mode,
+                model_preference or 'auto',
+                status,
+                None,
+                clean_idem,
+                json.dumps(payload, ensure_ascii=False),
+                created_by,
+                ts,
+                ts,
+            ),
+        )
+        db.commit()
+    except Exception:
+        # Handle atomic concurrent duplicate idempotency_key race cleanly
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        if clean_idem:
+            existing = get_agent_task_by_idempotency_key(db, clean_idem)
+            if existing:
+                return existing
+        raise
     return get_agent_task(db, task_id)  # type: ignore[return-value]
 
 
 def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
     payload = json.loads(row['payload_json'])
+    try:
+        idem = row['idempotency_key']
+    except Exception:
+        idem = None
     return {
         'id': row['id'],
         'project_id': row['project_id'],
@@ -99,7 +160,17 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
         'model_preference': row['model_preference'],
         'status': row['status'],
         'plan_artifact_id': row['plan_artifact_id'],
+        'idempotency_key': idem,
         'prompt': payload.get('prompt', ''),
+        'stage_code': payload.get('stage_code'),
+        'stage_label': payload.get('stage_label'),
+        'model_used': payload.get('model_used'),
+        'provider': payload.get('provider'),
+        'file_count': int(payload.get('file_count') or 0),
+        'attempts': int(payload.get('attempts') or 1),
+        'heartbeat_at': payload.get('heartbeat_at') or row['updated_at'],
+        'started_at': payload.get('started_at') or row['created_at'],
+        'completed_at': payload.get('completed_at'),
         'events': payload.get('events', []),
         'error': payload.get('error'),
         'result': payload.get('result'),
@@ -124,7 +195,44 @@ def list_agent_tasks(
     return [_row_to_task(r) for r in rows]
 
 
-def list_active_build_tasks(db: sqlite3.Connection) -> list[dict[str, Any]]:
+def mark_abandoned_build_tasks(
+    db: sqlite3.Connection,
+    *,
+    max_stale_seconds: int = 360,
+    reason: str = 'Build was interrupted or exceeded its execution deadline. You can safely retry.',
+    force_all: bool = False,
+) -> list[str]:
+    """Fail active build tasks whose heartbeat has gone stale (or all active tasks on cold server restart)."""
+    rows = db.execute(
+        """
+        SELECT * FROM agent_tasks
+        WHERE mode = 'execution'
+          AND title LIKE 'Build %'
+          AND status IN ('QUEUED', 'PLANNING', 'RUNNING', 'BUILDING', 'TESTING', 'REPAIRING')
+        """
+    ).fetchall()
+    now_dt = datetime.now(timezone.utc)
+    marked: list[str] = []
+    for row in rows:
+        task = _row_to_task(row)
+        hb = _parse_iso_utc(task.get('heartbeat_at') or task.get('updated_at'))
+        stale = force_all or (hb is not None and (now_dt - hb).total_seconds() > max_stale_seconds)
+        if stale:
+            update_agent_task_status(
+                db,
+                task['id'],
+                status='FAILED',
+                stage_code='interrupted',
+                stage_label='Build interrupted',
+                message=reason,
+                error=reason,
+            )
+            marked.append(task['id'])
+    return marked
+
+
+def list_active_build_tasks(db: sqlite3.Connection, *, max_stale_seconds: int = 360) -> list[dict[str, Any]]:
+    mark_abandoned_build_tasks(db, max_stale_seconds=max_stale_seconds)
     rows = db.execute(
         """
         SELECT * FROM agent_tasks
@@ -135,6 +243,11 @@ def list_active_build_tasks(db: sqlite3.Connection) -> list[dict[str, Any]]:
         """
     ).fetchall()
     return [_row_to_task(row) for row in rows]
+
+
+def is_task_cancelled(db: sqlite3.Connection, task_id: str) -> bool:
+    row = db.execute('SELECT status FROM agent_tasks WHERE id = ?', (task_id,)).fetchone()
+    return bool(row and row['status'] == 'CANCELLED')
 
 
 def get_agent_task(db: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any]]:
@@ -148,6 +261,11 @@ def update_agent_task_status(
     *,
     status: TaskStatus,
     message: str = '',
+    stage_code: Optional[str] = None,
+    stage_label: Optional[str] = None,
+    model_used: Optional[str] = None,
+    provider: Optional[str] = None,
+    file_count: Optional[int] = None,
     plan_artifact_id: Optional[str] = None,
     build_id: Optional[str] = None,
     error: Optional[str] = None,
@@ -158,11 +276,26 @@ def update_agent_task_status(
         return None
     ts = now_iso()
     payload = json.loads(row['payload_json'])
-    payload.setdefault('events', []).append({
+    event_entry: dict[str, Any] = {
         'stage': status,
         'message': message or f'Transitioned to {status}',
         'timestamp': ts,
-    })
+    }
+    if stage_code:
+        payload['stage_code'] = stage_code
+        event_entry['stage_code'] = stage_code
+    if stage_label:
+        payload['stage_label'] = stage_label
+    if model_used:
+        payload['model_used'] = model_used
+    if provider:
+        payload['provider'] = provider
+    if file_count is not None:
+        payload['file_count'] = int(file_count)
+    payload['heartbeat_at'] = ts
+    if status in ('COMPLETED', 'FAILED', 'CANCELLED', 'PARTIAL'):
+        payload['completed_at'] = ts
+    payload.setdefault('events', []).append(event_entry)
     if error is not None:
         payload['error'] = error
     if result is not None:
@@ -280,7 +413,7 @@ def capture_workspace_snapshot(
     *,
     label: str = 'checkpoint',
 ) -> dict[str, Any]:
-    ws = AgentWorkspace(build_id)
+    ws = AgentWorkspace(build_id, persist=True)
     files_map: dict[str, str] = {}
     for path in ws.list_files():
         res = ws.read_file(path)
@@ -298,7 +431,7 @@ def capture_workspace_snapshot(
 
 def compute_workspace_changes(db: sqlite3.Connection, build_id: str) -> dict[str, Any]:
     """Compare current workspace files against the latest checkpoint snapshot (real unified diffs)."""
-    ws = AgentWorkspace(build_id)
+    ws = AgentWorkspace(build_id, persist=True)
     current: dict[str, str] = {}
     for path in ws.list_files():
         res = ws.read_file(path)
@@ -368,7 +501,7 @@ def revert_workspace_file(db: sqlite3.Connection, build_id: str, file_path: str)
     if not row:
         raise ValueError('No baseline checkpoint exists for this workspace.')
     baseline: dict[str, str] = json.loads(row['files_json'])
-    ws = AgentWorkspace(build_id)
+    ws = AgentWorkspace(build_id, persist=True)
     if file_path in baseline:
         ws.write_file(file_path, baseline[file_path])
         return {'path': file_path, 'action': 'restored'}

@@ -360,12 +360,25 @@ def init_db() -> None:
                 model_preference TEXT NOT NULL,
                 status TEXT NOT NULL,
                 plan_artifact_id TEXT,
+                idempotency_key TEXT,
                 payload_json TEXT NOT NULL,
                 created_by TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
             """
+        )
+        try:
+            conn.execute('ALTER TABLE agent_tasks ADD COLUMN idempotency_key TEXT')
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        conn.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tasks_idempotency_key '
+            'ON agent_tasks(idempotency_key) WHERE idempotency_key IS NOT NULL'
         )
         conn.execute(
             """
