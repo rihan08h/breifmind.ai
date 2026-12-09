@@ -4,6 +4,7 @@ import asyncio
 import base64
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import sys
 from typing import Any
 from uuid import uuid4
@@ -320,6 +321,11 @@ class AgentWorkspace:
                     else:
                         self._store_file(path, previous_content)
                 raise
+            try:
+                from .sandbox_runtime import push_file_to_active_e2b_sandboxes
+                push_file_to_active_e2b_sandboxes(self.project_id, path, content_bytes)
+            except Exception:
+                pass
             return {'written': path, 'bytes': len(content_bytes)}
         except (CodeAgentError, OSError, UnicodeError) as exc:
             return {'error': str(exc)}
@@ -463,7 +469,7 @@ async def answer_with_agent_async(
     else:
         answer = raw_result['answer']
         tool_trace = raw_result.get('tool_trace', [])
-        model_used = raw_result.get('model_used', MODEL)
+        model_used = raw_result.get('model_used') or 'unknown'
 
     return {
         'build_id': workspace.project_id,

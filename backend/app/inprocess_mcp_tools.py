@@ -271,11 +271,11 @@ def build_workspace_tools(workspace: AgentWorkspace) -> tuple[list[Any], dict[st
         return json.dumps(workspace.read_file(path), ensure_ascii=False)
 
     def write_project_file(path: str, content: str) -> str:
-        """Create or overwrite a single text file in the generated project workspace."""
+        """Create or overwrite a single text file in the generated project workspace. Prefer calling this one file at a time as each file is ready so the user sees live progress."""
         return json.dumps(workspace.write_file(path, content), ensure_ascii=False)
 
     def write_multiple_project_files(files: list[FileWriteItem]) -> str:
-        """Create or overwrite multiple project files in a single fast batch call. Prefer this when scaffolding an app."""
+        """Create or overwrite multiple small config files in a single batch call."""
         written = []
         errors = []
         for item in files:
