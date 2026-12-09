@@ -34,6 +34,82 @@ logger = logging.getLogger(__name__)
 
 E2B_WORKSPACE_PATH = '/home/user/workspace'
 
+# Active E2B terminal sandboxes keyed by build_id -> sandbox object id -> (sandbox, synced_paths).
+# Lets AgentWorkspace.write_bytes stream newly generated files straight into open E2B terminals
+# one by one, and prevents closing an older terminal from deleting newly generated workspace files.
+_ACTIVE_E2B_TERMINALS_LOCK = threading.Lock()
+_ACTIVE_E2B_TERMINALS: dict[str, dict[int, tuple[Any, set[str]]]] = {}
+
+
+def _is_excluded_e2b_file(relative_path: str) -> bool:
+    parts = [p for p in relative_path.replace('\\', '/').split('/') if p]
+    if not parts:
+        return True
+    excluded_dirs = {'.git', '.venv', 'venv', 'node_modules', '__pycache__'}
+    if any(part in excluded_dirs for part in parts[:-1]):
+        return True
+    lower_name = parts[-1].lower()
+    return (
+        lower_name == '.env'
+        or lower_name.startswith('.env.')
+        or lower_name in ('.npmrc', '.netrc', 'id_rsa', 'id_ed25519')
+        or lower_name.endswith(('.pem', '.key'))
+    )
+
+
+def _register_e2b_terminal(build_id: str, sandbox: Any, synced_paths: set[str]) -> None:
+    with _ACTIVE_E2B_TERMINALS_LOCK:
+        _ACTIVE_E2B_TERMINALS.setdefault(build_id, {})[id(sandbox)] = (sandbox, synced_paths)
+
+
+def _unregister_e2b_terminal(build_id: str, sandbox: Any) -> Optional[set[str]]:
+    with _ACTIVE_E2B_TERMINALS_LOCK:
+        bucket = _ACTIVE_E2B_TERMINALS.get(build_id)
+        if not bucket:
+            return None
+        entry = bucket.pop(id(sandbox), None)
+        if not bucket:
+            _ACTIVE_E2B_TERMINALS.pop(build_id, None)
+        return set(entry[1]) if entry is not None else None
+
+
+def push_file_to_active_e2b_sandboxes(build_id: str, relative_path: str, content: bytes) -> None:
+    """Best-effort live push of a single newly written file into active E2B sandboxes for build_id."""
+    clean_path = str(relative_path or '').replace('\\', '/').lstrip('/')
+    if not clean_path or _is_excluded_e2b_file(clean_path):
+        return
+
+    targets: list[tuple[Any, Optional[set[str]]]] = []
+    with _ACTIVE_E2B_TERMINALS_LOCK:
+        for sandbox, synced_paths in (_ACTIVE_E2B_TERMINALS.get(build_id) or {}).values():
+            targets.append((sandbox, synced_paths))
+
+    # Also sync into an active E2B preview sandbox if one is running for this build.
+    try:
+        sup = globals().get('supervisor')
+        managed = sup._procs.get(build_id) if sup is not None else None
+        if managed is not None and managed.remote_sandbox is not None:
+            targets.append((managed.remote_sandbox, None))
+    except Exception:
+        pass
+
+    if not targets:
+        return
+
+    remote_path = f'{E2B_WORKSPACE_PATH}/{clean_path}'
+
+    def _upload_one() -> None:
+        for sandbox, synced_paths in targets:
+            try:
+                sandbox.files.write_files([{'path': remote_path, 'data': content}])
+                if synced_paths is not None:
+                    with _ACTIVE_E2B_TERMINALS_LOCK:
+                        synced_paths.add(clean_path)
+            except Exception:
+                logger.debug('Live E2B file sync skipped for %s/%s.', build_id, clean_path, exc_info=True)
+
+    threading.Thread(target=_upload_one, name=f'e2b-push-{build_id[:8]}', daemon=True).start()
+
 
 class _NoPreviewRedirect(HTTPRedirectHandler):
     def redirect_request(self, _request, _response, _code, _message, _headers, _new_url):
@@ -94,9 +170,14 @@ def runtime_isolation_status() -> dict[str, Any]:
     }
 
 
-def _upload_workspace_to_e2b(sandbox: Any, workspace_root: Path) -> int:
+def _upload_workspace_to_e2b(
+    sandbox: Any,
+    workspace_root: Path,
+    uploaded_paths: Optional[set[str]] = None,
+) -> int:
     excluded_dirs = {'.git', '.venv', 'venv', 'node_modules', '__pycache__'}
     files = []
+    rel_paths: list[str] = []
     for current, dirs, names in os.walk(workspace_root, followlinks=False):
         current_path = Path(current)
         dirs[:] = [
@@ -114,14 +195,18 @@ def _upload_workspace_to_e2b(sandbox: Any, workspace_root: Path) -> int:
                 or lower_name.endswith(('.pem', '.key'))
             ):
                 continue
+            rel = path.relative_to(workspace_root).as_posix()
+            rel_paths.append(rel)
             files.append({
-                'path': f'{E2B_WORKSPACE_PATH}/{path.relative_to(workspace_root).as_posix()}',
+                'path': f'{E2B_WORKSPACE_PATH}/{rel}',
                 'data': path.read_bytes(),
             })
 
     sandbox.commands.run(f'mkdir -p {E2B_WORKSPACE_PATH}')
     if files:
         sandbox.files.write_files(files)
+    if uploaded_paths is not None:
+        uploaded_paths.update(rel_paths)
     return len(files)
 
 
@@ -146,7 +231,11 @@ def _sandbox_metadata(build_id: str, purpose: str, user_id: Optional[str] = None
     return metadata
 
 
-def _sync_e2b_workspace(sandbox: Any, workspace: AgentWorkspace) -> None:
+def _sync_e2b_workspace(
+    sandbox: Any,
+    workspace: AgentWorkspace,
+    synced_paths: Optional[set[str]] = None,
+) -> None:
     entries = sandbox.files.list(E2B_WORKSPACE_PATH, depth=20)
     remote_files: dict[str, bytes] = {}
     total_bytes = 0
@@ -188,6 +277,11 @@ def _sync_e2b_workspace(sandbox: Any, workspace: AgentWorkspace) -> None:
 
     for relative in workspace._all_file_paths():
         if relative not in remote_files:
+            # Only delete a local file if it was previously synced to this E2B sandbox
+            # (meaning the user deleted it in the terminal). Never wipe newly generated
+            # files from an older/empty terminal session closing.
+            if synced_paths is not None and relative not in synced_paths:
+                continue
             target = workspace._target(relative)
             if target.is_file():
                 target.unlink()
@@ -225,13 +319,15 @@ async def _run_e2b_terminal(
                 },
             )
             try:
-                _upload_workspace_to_e2b(sandbox, workspace.root)
+                uploaded_paths: set[str] = set()
+                _upload_workspace_to_e2b(sandbox, workspace.root, uploaded_paths=uploaded_paths)
                 terminal = sandbox.pty.create(
                     PtySize(rows=24, cols=80),
                     cwd=E2B_WORKSPACE_PATH,
                     envs={'TERM': 'xterm-256color'},
                     timeout=0,
                 )
+                _register_e2b_terminal(build_id, sandbox, uploaded_paths)
                 return sandbox, terminal
             except Exception:
                 try:
@@ -303,9 +399,10 @@ async def _run_e2b_terminal(
                 await asyncio.to_thread(sandbox.pty.kill, terminal.pid)
             except Exception:
                 logger.exception('Unable to stop E2B terminal process for build %s.', build_id)
+        synced_paths = _unregister_e2b_terminal(build_id, sandbox)
         sync_error: Optional[str] = None
         try:
-            await asyncio.to_thread(_sync_e2b_workspace, sandbox, workspace)
+            await asyncio.to_thread(_sync_e2b_workspace, sandbox, workspace, synced_paths)
         except Exception as exc:
             logger.exception('Unable to synchronize E2B workspace for build %s.', build_id)
             sync_error = str(exc)[:300]
