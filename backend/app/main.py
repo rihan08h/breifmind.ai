@@ -1,4 +1,6 @@
 import asyncio
+import base64
+from pathlib import PurePosixPath
 import hashlib
 from io import BytesIO
 import json
@@ -1056,6 +1058,61 @@ def api_build_revert(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _file_updates(build_id, known):
+    db = get_connection()
+    try:
+        rows = db.execute(
+            'SELECT file_path, updated_at FROM workspace_files WHERE build_id = ? ORDER BY updated_at, file_path',
+            (build_id,),
+        ).fetchall()
+        versions = {}
+        updates = []
+        for row in rows:
+            path, stamp = row['file_path'], row['updated_at']
+            if not AgentWorkspace.visible_file(PurePosixPath(path)):
+                continue
+            versions[path] = stamp
+            if known.get(path) == stamp:
+                continue
+            stored = db.execute(
+                'SELECT content_base64, updated_at FROM workspace_files WHERE build_id = ? AND file_path = ?',
+                (build_id, path),
+            ).fetchone()
+            if stored is None:
+                del versions[path]
+                continue
+            versions[path] = stored['updated_at']
+            try:
+                content = base64.b64decode(stored['content_base64']).decode('utf-8')
+            except UnicodeDecodeError:
+                content = None
+            updates.append({'path': path, 'content': content})
+        return versions, updates
+    finally:
+        db.close()
+
+
+@app.get('/api/agent/builds/{build_id}/file-updates', dependencies=[Depends(_authorize_agent_build_access)])
+async def api_file_updates(build_id: str, request: Request):
+    async def events():
+        known = {}
+        first = True
+        ticks = 0
+        while not await request.is_disconnected():
+            versions, updates = await asyncio.to_thread(_file_updates, build_id, known)
+            if first or versions != known:
+                yield json.dumps({'files': list(versions), 'updates': updates}) + '\n'
+            elif ticks % 15 == 0:
+                yield '\n'
+            known = versions
+            first = False
+            ticks += 1
+            await asyncio.sleep(1)
+
+    return StreamingResponse(events(), media_type='application/x-ndjson',
+                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
+
+
 @app.get('/api/tasks')
 def api_list_tasks(
     project_id: Optional[str] = None,
@@ -1497,7 +1554,7 @@ async def api_build_from_brief(
         )
 
     custom_prompt = (payload.message or '').strip()
-    prompt = custom_prompt or (
+    prompt = (
         f'Build a complete, runnable web application for the BriefMind project "{project.title}" '
         f'(project_id="{project.id}", domain="{project.domain}"). '
         'First call `get_project_context` and `get_brief_sections` to inspect all verified requirements, '
@@ -1643,46 +1700,16 @@ async def _run_autonomous_build_task(
             raise RuntimeError('Project was deleted before its build started.')
 
         steps: list[dict[str, Any]] = []
-        if len(project.sections) < 12:
-            try:
-                project.sections = await asyncio.to_thread(compile_12_section_brief, project)
-                project.stage = 'COMPILED'
-                project.clarity_score = compute_clarity_score(project)
-                project.updated_at = _now_iso()
-                project = save_project(db, project)
-                create_brief_version(
-                    db,
-                    project,
-                    created_by='autonomous-builder',
-                    note='Auto-compiled 12-section Engineering Brief',
-                )
-                steps.append({
-                    'stage': 'brief',
-                    'status': 'done',
-                    'detail': 'Compiled 12-section engineering brief.',
-                })
-            except AIServiceError as exc:
-                steps.append({
-                    'stage': 'brief',
-                    'status': 'warning',
-                    'detail': f'Brief compilation skipped ({exc}); proceeding directly from approved requirements.',
-                })
-        else:
-            steps.append({
-                'stage': 'brief',
-                'status': 'done',
-                'detail': 'Using existing 12-section engineering brief.',
-            })
-
         req_lines = '\n'.join(f'- {r.category}: {r.statement}' for r in project.requirements)
         custom_prompt = (user_message or '').strip()
-        prompt = custom_prompt or (
+        prompt = (
             f'Build a complete, polished, runnable web application for "{project.title}" '
             f'(domain: {project.domain}).\n'
             f'User request: {project.original_prompt}\n'
             f'Approved requirements:\n{req_lines}\n\n'
+            f'Additional build instructions: {custom_prompt}\n'
             'You already have all approved requirements above — do NOT call get_project_context or get_brief_sections. '
-            'Immediately call `write_multiple_project_files` ONCE to write all required files '
+            'Publish each complete file with write_project_file as it is ready. Start with the entry page '
             '(index.html, styles.css, app.js, package.json with a working dev script, and README.md), '
             'then reply with a short 2-sentence summary.'
         )
@@ -1714,6 +1741,40 @@ async def _run_autonomous_build_task(
             raise RuntimeError(
                 f'Workspace synchronization failed for generated file(s): {", ".join(missing_files[:5])}'
             )
+        project = get_project(db, project_id)
+        if project is None:
+            raise RuntimeError('Project was deleted during generation.')
+        if len(project.sections) < 12:
+            try:
+                project.sections = await asyncio.to_thread(compile_12_section_brief, project)
+                project.stage = 'COMPILED'
+                project.clarity_score = compute_clarity_score(project)
+                project.updated_at = _now_iso()
+                project = save_project(db, project)
+                create_brief_version(
+                    db,
+                    project,
+                    created_by='autonomous-builder',
+                    note='Auto-compiled 12-section Engineering Brief',
+                )
+                steps.append({
+                    'stage': 'brief',
+                    'status': 'done',
+                    'detail': 'Compiled 12-section engineering brief.',
+                })
+            except AIServiceError as exc:
+                steps.append({
+                    'stage': 'brief',
+                    'status': 'warning',
+                    'detail': f'Brief compilation skipped ({exc}); proceeding directly from approved requirements.',
+                })
+        else:
+            steps.append({
+                'stage': 'brief',
+                'status': 'done',
+                'detail': 'Using existing 12-section engineering brief.',
+            })
+
         _ensure_runnable_package_json(resolved_build_id)
         try:
             ws = AgentWorkspace(resolved_build_id, persist=True)
@@ -1924,6 +1985,18 @@ async def api_autonomous_build(
     }
 
 
+def _save_answer_revision(db, project):
+    previous = project.updated_at
+    project.updated_at = _now_iso()
+    cursor = db.execute(
+        'UPDATE projects SET payload_json = ?, stage = ?, updated_at = ? WHERE id = ? AND updated_at = ?',
+        (project.model_dump_json(), project.stage, project.updated_at, project.id, previous),
+    )
+    db.commit()
+    if cursor.rowcount != 1:
+        raise HTTPException(status_code=409, detail='Project changed. Refresh before retrying this answer.')
+
+
 @app.post(
     '/api/projects/{project_id}/answer',
     response_model=ProjectRecord,
@@ -1933,6 +2006,7 @@ def api_answer_question(
     project_id: str,
     payload: AnswerQuestionRequest,
     response: Response = None,
+    save_only: bool = False,
     db: sqlite3.Connection = Depends(get_db),
 ):
     project = get_project(db, project_id)
@@ -1942,6 +2016,21 @@ def api_answer_question(
     target_q = next((q for q in project.questions if q.id == payload.question_id), None)
     if not target_q:
         raise HTTPException(status_code=404, detail='Question not found')
+
+    answer = payload.answer.strip()
+    if not answer:
+        raise HTTPException(status_code=422, detail='Enter an answer.')
+    if target_q.answered:
+        if target_q.selected_option == answer:
+            return project
+        raise HTTPException(status_code=409, detail='This question already has a different answer.')
+    if save_only:
+        if target_q.selected_option != answer:
+            target_q.selected_option = answer
+            _save_answer_revision(db, project)
+        return project
+    if target_q.selected_option and target_q.selected_option != answer:
+        raise HTTPException(status_code=409, detail='The saved answer changed. Refresh and retry.')
 
     try:
         result = process_interview_answer(project, target_q, payload.answer)
@@ -2006,8 +2095,8 @@ def api_answer_question(
         project.stage = 'VALIDATION'
 
     project.clarity_score = compute_clarity_score(project)
-    project.updated_at = _now_iso()
-    return save_project(db, project)
+    _save_answer_revision(db, project)
+    return project
 
 
 @app.post(
