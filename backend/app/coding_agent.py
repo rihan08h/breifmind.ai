@@ -58,6 +58,10 @@ _WINDOWS_RESERVED_NAMES = {
 class CodeAgentError(RuntimeError):
     """Raised when the coding agent cannot safely complete a request."""
 
+    def __init__(self, message: str, *, status_code: int = 500):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 def new_project_id() -> str:
     return f'build-{uuid4().hex[:16]}'
@@ -423,7 +427,7 @@ async def _invoke_agent(
             task=task,
         )
     except AIServiceError as exc:
-        raise CodeAgentError(str(exc)) from exc
+        raise CodeAgentError(str(exc), status_code=exc.status_code) from exc
 
 
 async def answer_with_agent_async(
