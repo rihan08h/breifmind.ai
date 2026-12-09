@@ -19,6 +19,8 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
+  answerQuestionRemote,
+  watchBuildFiles,
   approveRequirementSummaryRemote,
   autonomousBuildRemote,
   chatWithCodeAgentRemote,
@@ -39,7 +41,6 @@ export default function AgentPanel({ onSwitchProject }) {
   const capabilities = useAppStore((s) => s.capabilities);
   const analyzePrompt = useAppStore((s) => s.analyzePrompt);
   const discoverInProject = useAppStore((s) => s.discoverInProject);
-  const answerQuestion = useAppStore((s) => s.answerQuestion);
   const runProjectAgent = useAppStore((s) => s.runProjectAgent);
   const upsertProject = useAppStore((s) => s.upsertProject);
   const loadProjectIntelligence = useAppStore((s) => s.loadProjectIntelligence);
@@ -55,6 +56,49 @@ export default function AgentPanel({ onSwitchProject }) {
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState([]);
   const [busy, setBusy] = useState(false);
+  const [watchedBuild, setWatchedBuild] = useState(null);
+  useEffect(() => {
+    if (!watchedBuild || watchedBuild.project !== activeProjectId) return;
+    const controller = new AbortController();
+    const { id } = watchedBuild;
+    let openedFirstFile = false;
+    const receive = ({ files, updates }) => {
+      if (controller.signal.aborted || useWorkbenchStore.getState().activeBuildId !== id ||
+          useAppStore.getState().activeProjectId !== watchedBuild.project) return;
+      useWorkbenchStore.setState((state) => {
+        const buffers = { ...state.unsavedBuffers };
+        for (const { path, content } of updates) {
+          const key = `${id}::${path}`;
+          const old = buffers[key];
+          if (typeof content === 'string' && (!old || old.draft === old.original)) {
+            buffers[key] = { original: content, draft: content };
+          }
+        }
+        return { buildFiles: files, unsavedBuffers: buffers };
+      });
+      const state = useWorkbenchStore.getState();
+      const firstSource = updates.find(({ path, content }) => typeof content === 'string' && /\.(html|css|jsx?|tsx?)$/i.test(path));
+      if (!openedFirstFile && firstSource && state.activeTabId === 'welcome') {
+        openedFirstFile = true;
+        state.openEditorTab({
+          id: `file:${id}:${firstSource.path}`, type: 'file', buildId: id,
+          filePath: firstSource.path, title: firstSource.path.split('/').pop(),
+        });
+      }
+    };
+    const follow = async () => {
+      while (!controller.signal.aborted) {
+        try {
+          await watchBuildFiles(id, controller.signal, receive);
+        } catch (err) {
+          if ([401, 403, 404].includes(err.response?.status)) return;
+        }
+        if (!controller.signal.aborted) await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    };
+    follow();
+    return () => controller.abort();
+  }, [watchedBuild, activeProjectId]);
   const [busyLabel, setBusyLabel] = useState('');
   const [error, setError] = useState('');
   const [lastModelUsed, setLastModelUsed] = useState('');
@@ -140,7 +184,7 @@ export default function AgentPanel({ onSwitchProject }) {
   const getRequestError = (err) => {
     const detail = err?.response?.data?.detail;
     const message = typeof detail === 'string' ? detail : detail?.message || err.message;
-    if (message?.includes('Structured response validation failed')) {
+    if (!message?.startsWith('Your answer is saved.') && message?.includes('Structured response validation failed')) {
       return `${message} No project changes were saved. Try again; if it persists, contact support with the field path and error type above.`;
     }
     return message;
@@ -159,18 +203,36 @@ export default function AgentPanel({ onSwitchProject }) {
     busy,
   ]);
 
+  const submitClarification = async (project, question, text) => {
+    setBusyLabel('Saving your answer…');
+    const saved = await answerQuestionRemote(project.id, question.id, text, true);
+    if (useAppStore.getState().activeProjectId !== project.id) return;
+    upsertProject(saved);
+    if (saved.questions.find(q => q.id === question.id)?.answered) return;
+    setBusyLabel('Answer saved. Checking requirements…');
+    try {
+      const updated = await answerQuestionRemote(project.id, question.id, text);
+      if (useAppStore.getState().activeProjectId !== project.id) return;
+      upsertProject(updated);
+      if (updated?._model_used) setLastModelUsed(updated._model_used);
+      await loadProjectIntelligence(project.id);
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      throw new Error(`Your answer is saved. Analysis is pending. ${typeof detail === 'string' ? detail : err.message}`);
+    }
+  };
+
   const handleAnswerOption = async (answerText) => {
     if (!activeProject || !activeQuestion || busy) return;
     setBusy(true);
     setBusyLabel('Thinking...');
     setError('');
     try {
-      const updatedProject = await answerQuestion(activeProject.id, activeQuestion.id, answerText);
-      if (updatedProject?._model_used) setLastModelUsed(updatedProject._model_used);
-      await loadProjectIntelligence(activeProject.id);
+      await submitClarification(activeProject, activeQuestion, answerText);
     } catch (err) {
       setError(getRequestError(err));
     } finally {
+      setWatchedBuild(null);
       setBusy(false);
       setBusyLabel('');
     }
@@ -203,6 +265,7 @@ export default function AgentPanel({ onSwitchProject }) {
         validBuildId ||
         (await wb.ensureWorkspaceForProject(activeProject.id, activeProject.title))?.id;
 
+      setWatchedBuild({ id: targetBuild, project: activeProject.id });
       const buildTask = await autonomousBuildRemote(activeProject.id, {
         buildId: targetBuild,
         message: customMessage,
@@ -266,6 +329,7 @@ export default function AgentPanel({ onSwitchProject }) {
     } catch (err) {
       setError(getRequestError(err));
     } finally {
+      setWatchedBuild(null);
       setBusy(false);
       setBusyLabel('');
     }
@@ -316,9 +380,7 @@ export default function AgentPanel({ onSwitchProject }) {
       // 2. Open clarification question -> answer it in chat
       if (activeQuestion) {
         setBusyLabel('Processing your answer...');
-        const updatedProject = await answerQuestion(activeProject.id, activeQuestion.id, text);
-        if (updatedProject?._model_used) setLastModelUsed(updatedProject._model_used);
-        await loadProjectIntelligence(activeProject.id);
+        await submitClarification(activeProject, activeQuestion, text);
         return;
       }
 
@@ -337,6 +399,7 @@ export default function AgentPanel({ onSwitchProject }) {
         const folderScopePrefix = wb.selectedFolder
           ? `[Active Folder Scope: "${wb.selectedFolder}/" — ONLY modify or create files inside "${wb.selectedFolder}/" unless explicitly asked to edit outside it.]\n\n`
           : '';
+        setWatchedBuild({ id: targetBuild, project: activeProject.id });
         const result = await chatWithCodeAgentRemote({
           message: `${folderScopePrefix}${text}`,
           projectId: targetBuild,
@@ -371,6 +434,7 @@ export default function AgentPanel({ onSwitchProject }) {
     } catch (err) {
       setError(getRequestError(err));
     } finally {
+      setWatchedBuild(null);
       setBusy(false);
       setBusyLabel('');
     }
@@ -476,6 +540,13 @@ export default function AgentPanel({ onSwitchProject }) {
             <p className="text-[12.5px] font-medium leading-snug text-[var(--bm-text-bright)]">
               {activeQuestion.prompt}
             </p>
+            {activeQuestion.selected_option && (
+              <div className="text-xs">
+                <p>Saved answer: {activeQuestion.selected_option}</p>
+                <button type="button" disabled={busy} className="underline"
+                  onClick={() => handleAnswerOption(activeQuestion.selected_option)}>Retry analysis</button>
+              </div>
+            )}
             {activeQuestion.options?.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
                 {activeQuestion.options.map((opt) => (
