@@ -244,7 +244,9 @@ class ModelRouter:
         max_output_tokens: int,
         max_retries: Optional[int],
     ) -> LLMResponse:
-        deadline = time.monotonic() + self.request_timeout_seconds
+        # Allow two full attempts for an interview answer within the browser's 120 s timeout.
+        total_budget = self.request_timeout_seconds * (2 if task == 'clarification' else 1)
+        deadline = time.monotonic() + total_budget
         last_provider_error: Optional[ProviderError] = None
         last_validation_error: Optional[StructuredOutputError] = None
         repair_available = True
