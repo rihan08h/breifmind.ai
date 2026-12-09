@@ -148,6 +148,7 @@ class CodeAgentRequest(BaseModel):
     project_id: Optional[str] = None
     linked_project_id: Optional[str] = None
     history: List[CodeAgentMessage] = Field(default_factory=list, max_length=20)
+    task: Literal['coding', 'debugging'] = 'coding'
 
 
 class AgentToolTraceItem(BaseModel):
