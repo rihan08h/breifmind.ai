@@ -213,6 +213,7 @@ async def run_langgraph_direct_agent(
     recursion_limit: int = 42,
     temperature: float = 0.2,
     preferred_model: str | None = None,
+    task: str = 'coding',
 ) -> dict[str, Any]:
     """Run a LangGraph ReAct agent directly against in-process tools (zero Windows stdio teardown crashes)
     through the centralized multi-provider router.
@@ -249,7 +250,7 @@ async def run_langgraph_direct_agent(
         routed_model, model_usage = await asyncio.to_thread(
             router.build_agent_chat_model,
             tools=all_tools,
-            task='frontend',
+            task=task,
             complexity='high',
             temperature=temperature,
             preferred_model_id=preferred_model,
@@ -433,6 +434,7 @@ async def run_project_copilot_agent(
         message=message,
         history=history,
         recursion_limit=36,
+        task='discovery',
     )
 
 
