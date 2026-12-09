@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import re
 import sys
 from dataclasses import dataclass
 from typing import Literal, Optional
@@ -230,7 +231,9 @@ def extract_initial_requirements(
         'Mark CONFIRMED only when the client explicitly stated it. Mark important missing '
         'decisions as MISSING and optional recommendations as UNVERIFIED. Create one concise '
         'highest-priority clarification question per important unresolved decision, with '
-        'useful answer options. Keep requirement dependencies as zero-based indexes into '
+        'useful answer options. Put every question in the questions array; do not put a '
+        'clarification question only in the summary. Every MISSING requirement must have a '
+        'question targeting its zero-based requirement index. Keep requirement dependencies as zero-based indexes into '
         'the requirements array. Use the requested title/domain hint when provided. '
         'Return a useful summary of what you understood.\n\n'
         f'Product request:\n{json.dumps(request_data, ensure_ascii=False)}',
@@ -247,8 +250,58 @@ def extract_initial_requirements(
         _to_requirement(item, index, id_map=requirement_ids)
         for index, item in enumerate(draft.requirements)
     ]
+    question_drafts = list(draft.questions)
+    missing_indexes = [
+        index for index, requirement in enumerate(draft.requirements)
+        if requirement.status == 'MISSING'
+    ]
+    if not question_drafts:
+        summary_questions = re.findall(r'[^?]*\?', draft.summary)
+        if summary_questions:
+            question = summary_questions[-1].strip().rsplit('. ', 1)[-1].strip()
+            if question:
+                target_index = missing_indexes[0] if len(missing_indexes) == 1 else None
+                category = (
+                    draft.requirements[target_index].category
+                    if target_index is not None
+                    else 'Project clarification'
+                )
+                question_drafts.append(
+                    InitialQuestionDraft(
+                        category=category,
+                        prompt=question,
+                        target_requirement_index=target_index,
+                    )
+                )
+
+    covered_indexes = {
+        question.target_requirement_index
+        for question in question_drafts
+        if question.target_requirement_index is not None
+    }
+    unbound_categories = {
+        ' '.join(question.category.lower().split())
+        for question in question_drafts
+        if question.target_requirement_index is None
+    }
+    for index in missing_indexes:
+        requirement = draft.requirements[index]
+        category = ' '.join(requirement.category.lower().split())
+        if index in covered_indexes or category in unbound_categories:
+            continue
+        question_drafts.append(
+            InitialQuestionDraft(
+                category=requirement.category,
+                prompt=(
+                    'Could you clarify this requirement: '
+                    f'{requirement.statement.rstrip(".?")}?'
+                ),
+                target_requirement_index=index,
+            )
+        )
+
     questions = []
-    for item in draft.questions:
+    for item in question_drafts:
         target_id = None
         if item.target_requirement_index is not None:
             if 0 <= item.target_requirement_index < len(requirements):
@@ -310,6 +363,7 @@ def process_interview_answer(
         'Preserve client meaning. Detect semantic conflicts with existing requirements. '
         'Add only genuinely new requirements. Ask the next most useful question about an '
         'unresolved requirement, or return null when no more clarification is needed. '
+        'If a blocking MISSING requirement remains, next_question must not be null. '
         'Any next_question.target_requirement_id must be an existing requirement ID or null.\n\n'
         f'Project:\n{json.dumps(compact_project, ensure_ascii=False)}\n'
         f'Question:\n{json.dumps(compact_question, ensure_ascii=False)}\n'

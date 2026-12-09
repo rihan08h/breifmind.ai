@@ -279,6 +279,10 @@ def evaluate_readiness_gate(
         blockers.append(f"{len(dep_graph['cycles'])} circular dependency cycle(s) detected.")
 
     open_questions = sum(1 for q in project.questions if not q.answered)
+    if open_questions:
+        blockers.append(
+            f'{open_questions} unanswered clarification question(s) must be answered before approval.'
+        )
     discovery_complete = bool(reqs) and open_questions == 0 and len(open_conflicts) == 0
     validation_complete = len(blockers) == 0
     brief_compiled = len(project.sections) >= 12
