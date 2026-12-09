@@ -15,7 +15,7 @@ project_root = os.getenv('BRIEFMIND_AGENT_PROJECT_ROOT')
 if project_root:
     coding_agent.PROJECTS_ROOT = Path(project_root)
 
-workspace = AgentWorkspace(project_id)
+workspace = AgentWorkspace(project_id, persist=True)
 mcp = FastMCP('BriefMind Project Workspace')
 
 
