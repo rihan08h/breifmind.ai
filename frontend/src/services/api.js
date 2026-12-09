@@ -366,9 +366,9 @@ export async function deleteProjectRemote(projectId) {
   return res.data;
 }
 
-export async function answerQuestionRemote(projectId, questionId, answer) {
+export async function answerQuestionRemote(projectId, questionId, answer, saveOnly = false) {
   const res = await apiClient.post(
-    `/api/projects/${projectId}/answer`,
+    `/api/projects/${projectId}/answer${saveOnly ? "?save_only=true" : ""}`,
     {
       question_id: questionId,
       answer,
@@ -631,4 +631,27 @@ export async function fetchProjectArtifactsRemote(projectId) {
     `/api/projects/${encodeURIComponent(projectId)}/artifacts`
   );
   return res.data;
+}
+
+export async function watchBuildFiles(buildId, signal, onSnapshot) {
+  const res = await apiClient.get(`/api/agent/builds/${encodeURIComponent(buildId)}/file-updates`, {
+    adapter: 'fetch', responseType: 'stream', timeout: 0, signal,
+  });
+  const reader = res.data.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+      let end;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        if (line && !signal.aborted) onSnapshot(JSON.parse(line));
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
