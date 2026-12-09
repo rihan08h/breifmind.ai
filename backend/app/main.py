@@ -4,6 +4,7 @@ from io import BytesIO
 import json
 import logging
 import os
+import re
 import sqlite3
 from typing import Any, List, Optional
 from urllib.parse import quote
@@ -163,6 +164,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=['*'],
     allow_headers=['*'],
+    expose_headers=['X-BriefMind-Model'],
 )
 app.include_router(auth_router)
 
@@ -170,6 +172,7 @@ app.include_router(auth_router)
 @app.exception_handler(Exception)
 async def _unhandled_exception_handler(request: Request, exc: Exception):
     """Return structured JSON with CORS headers so browsers never mask 500s as Network Error."""
+    logger.error('Unhandled application exception type=%s', type(exc).__name__)
     headers: dict[str, str] = {}
     origin = request.headers.get('origin')
     if origin and (origin in allow_origins or '*' in allow_origins):
@@ -177,7 +180,7 @@ async def _unhandled_exception_handler(request: Request, exc: Exception):
         headers['Access-Control-Allow-Credentials'] = 'true'
     return JSONResponse(
         status_code=500,
-        content={'detail': f'Internal server error: {str(exc)[:300]}'},
+        content={'detail': 'Internal server error. Please retry the request.'},
         headers=headers,
     )
 
@@ -209,6 +212,21 @@ def _now_iso() -> str:
 
 def _raise_ai_http_error(exc: AIServiceError):
     raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+def _set_ai_model_header(response: Optional[Response], model_used: str) -> None:
+    if response is not None and model_used:
+        response.headers['X-BriefMind-Model'] = model_used
+
+
+def _agent_inference_task(payload: CodeAgentRequest) -> str:
+    if payload.task == 'debugging' or re.search(
+        r'\b(debug|bug|broken|crash|exception|error|not working)\b',
+        payload.message,
+        flags=re.IGNORECASE,
+    ):
+        return 'debugging'
+    return 'coding'
 
 
 def _raise_code_agent_http_error(exc: CodeAgentError):
@@ -771,6 +789,7 @@ async def api_agent_chat(
             project_id=payload.project_id,
             history=[message.model_dump() for message in payload.history],
             linked_project_id=effective_linked_id,
+            task=_agent_inference_task(payload),
         )
     except CodeAgentError as exc:
         _raise_code_agent_http_error(exc)
@@ -1277,6 +1296,7 @@ def api_create_empty_project(
 def api_discover_in_project(
     project_id: str,
     payload: DiscoverInProjectRequest,
+    response: Response = None,
     db: sqlite3.Connection = Depends(get_db),
 ):
     project = get_project(db, project_id)
@@ -1292,6 +1312,7 @@ def api_discover_in_project(
         )
     except AIServiceError as exc:
         _raise_ai_http_error(exc)
+    _set_ai_model_header(response, extracted.model_used)
 
     # Preserve the user's exact project name!
     project.original_prompt = prompt
@@ -1311,6 +1332,7 @@ def api_discover_in_project(
 def api_analyze_prompt(
     payload: AnalyzePromptRequest,
     db: sqlite3.Connection = Depends(get_db),
+    response: Response = None,
     user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
 ):
     user = _normalize_user(user)
@@ -1322,6 +1344,7 @@ def api_analyze_prompt(
         )
     except AIServiceError as exc:
         _raise_ai_http_error(exc)
+    _set_ai_model_header(response, extracted.model_used)
     now = _now_iso()
     project = ProjectRecord(
         id=f'proj-{uuid.uuid4().hex[:8]}',
@@ -1909,6 +1932,7 @@ async def api_autonomous_build(
 def api_answer_question(
     project_id: str,
     payload: AnswerQuestionRequest,
+    response: Response = None,
     db: sqlite3.Connection = Depends(get_db),
 ):
     project = get_project(db, project_id)
@@ -1923,6 +1947,7 @@ def api_answer_question(
         result = process_interview_answer(project, target_q, payload.answer)
     except AIServiceError as exc:
         _raise_ai_http_error(exc)
+    _set_ai_model_header(response, result.model_used)
 
     target_q.answered = True
     target_q.selected_option = payload.answer.strip()
@@ -2077,6 +2102,7 @@ def api_resolve_conflict(
 def api_compile_brief(
     project_id: str,
     payload: CompileBriefRequest,
+    response: Response = None,
     db: sqlite3.Connection = Depends(get_db),
 ):
     project = get_project(db, project_id)
@@ -2098,9 +2124,11 @@ def api_compile_brief(
         )
 
     try:
-        project.sections = compile_12_section_brief(project)
+        model_usage: list[str] = []
+        project.sections = compile_12_section_brief(project, model_usage=model_usage)
     except AIServiceError as exc:
         _raise_ai_http_error(exc)
+    _set_ai_model_header(response, model_usage[-1] if model_usage else '')
     project.stage = 'COMPILED'
     project.clarity_score = compute_clarity_score(project)
     project.updated_at = _now_iso()
