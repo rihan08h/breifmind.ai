@@ -1771,9 +1771,8 @@ def _autonomous_build_prompt(project: ProjectRecord, user_message: Optional[str]
         'do not force a fixed template or file list. Implement every approved core workflow '
         'and required screen, not just a package manifest or mock landing page. '
         'You already have all approved requirements above — do NOT call get_project_context or get_brief_sections. '
-        'Publish each complete source file to the workspace as it is ready. Inspect the '
-        'workspace before finishing, confirm that the application entry point and any '
-        'package-script entry points exist, and continue until the requested implementation '
+        'Prefer `write_multiple_project_files` to batch core source files together in minimal turns so generation finishes quickly. '
+        'Confirm that the application entry point and any package-script entry points exist, and continue until the requested implementation '
         'is complete. Never claim files or checks that were not completed.'
     )
 
