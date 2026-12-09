@@ -77,6 +77,7 @@ class ModelSpec:
     cost_per_1m_output: float = 0.0
     context_window: int = 128000
     supports_structured_output: bool = True
+    structured_output_mode: str = 'json_object'
     use_provider_override: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -128,6 +129,10 @@ class ModelRegistry:
                     cost_per_1m_output=float(item.get('cost_per_1m_output', 0.0)),
                     context_window=int(item.get('context_window', 128000)),
                     supports_structured_output=bool(item.get('supports_structured_output', True)),
+                    structured_output_mode=item.get(
+                        'structured_output_mode',
+                        'native_schema' if provider and provider.protocol == 'gemini' else 'json_object',
+                    ),
                     use_provider_override=bool(item.get('use_provider_override', False)),
                 )
             )
@@ -233,6 +238,8 @@ class ModelRegistry:
                     'configured': self.is_model_configured(m),
                     'capabilities': list(m.capabilities),
                     'complexity': m.complexity,
+                    'supports_structured_output': m.supports_structured_output,
+                    'structured_output_mode': m.structured_output_mode,
                     'cost_per_1m_input': m.cost_per_1m_input,
                     'cost_per_1m_output': m.cost_per_1m_output,
                     'context_window': m.context_window,
