@@ -103,6 +103,13 @@ export default function AgentPanel({ onSwitchProject }) {
           useAppStore.getState().activeProjectId !== watchedBuild.project) return;
       useWorkbenchStore.setState((state) => {
         const buffers = { ...state.unsavedBuffers };
+        const folderSet = new Set(state.buildFolders || []);
+        for (const f of files || []) {
+          const parts = f.split('/');
+          for (let i = 1; i < parts.length; i += 1) {
+            folderSet.add(parts.slice(0, i).join('/'));
+          }
+        }
         for (const { path, content } of updates) {
           const key = `${id}::${path}`;
           const old = buffers[key];
@@ -110,8 +117,18 @@ export default function AgentPanel({ onSwitchProject }) {
             buffers[key] = { original: content, draft: content };
           }
         }
-        return { buildFiles: files, unsavedBuffers: buffers };
+        return {
+          buildFiles: files,
+          buildFolders: Array.from(folderSet).sort(),
+          unsavedBuffers: buffers,
+        };
       });
+      if (updates?.length > 0) {
+        const newest = updates[updates.length - 1];
+        if (newest?.path) {
+          setBusyLabel(`Generated ${newest.path} (${(files || []).length} files)...`);
+        }
+      }
       const state = useWorkbenchStore.getState();
       const firstSource = updates.find(({ path, content }) => typeof content === 'string' && /\.(html|css|jsx?|tsx?)$/i.test(path));
       if (!openedFirstFile && firstSource && state.activeTabId === 'welcome') {
