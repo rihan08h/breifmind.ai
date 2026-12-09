@@ -2,8 +2,8 @@
 
 FastAPI + Pydantic v2 + SQLite (`sqlite3`) state persistence + LangGraph & MCP Agentic AI + Jinja2 & PDF export engine (`fpdf2`).
 
-## Gemini Discovery Workflow & Fallback Client
-Structured discovery and brief-generation calls live in [`app/ai_interface.py`](./app/ai_interface.py) and use [`app/gemini_client.py`](./app/gemini_client.py) for resilient automatic model fallback and rate-limit retries:
+## Centralized AI Routing
+Structured discovery, brief-generation, MCP-agent, and code-generation calls use the shared [`LLM/router.py`](../LLM/router.py) route. Configured Gemini and NVIDIA NIM models are checked against each provider's live model catalogue; transient provider errors and timeouts receive bounded retries before failover:
 - `extract_initial_requirements(...)`
 - `process_interview_answer(...)`
 - `compile_12_section_brief(...)`
@@ -15,8 +15,10 @@ BriefMind integrates LangGraph ReAct agents ([`app/agent_orchestrator.py`](./app
 
 Generated builds, conversations, and MCP tool traces are persisted in SQLite (`briefmind.db`) alongside projects and can be previewed, edited, or downloaded as ZIP archives.
 
-Set `GEMINI_API_KEY` in `backend/.env` (see [`.env.example`](./.env.example)).
-The key is only used by the backend and is never passed into MCP child subprocesses or frontend settings.
+Set `GEMINI_API_KEY` and/or `NVIDIA_API_KEY` in `backend/.env` (see [`.env.example`](./.env.example)).
+Provider credentials are only used by the backend and are never passed into MCP child subprocesses or frontend settings. A build is marked ready only after its generated files are synchronized, its preview starts, and the preview returns a successful HTTP health response.
+
+Production previews are deliberately disabled until a dedicated `PREVIEW_BASE_DOMAIN` is routed to the service with valid TLS and cross-origin preview routing is implemented and verified. Setting the domain value alone does not enable public previews. Isolated E2B terminals remain available independently.
 
 ## Run Locally
 ```bash
