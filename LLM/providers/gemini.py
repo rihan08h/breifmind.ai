@@ -129,7 +129,7 @@ class GeminiProvider(BaseProvider):
                 temperature=temperature,
                 max_output_tokens=max_output_tokens,
                 response_mime_type='application/json',
-                response_schema=response_model,
+                response_json_schema=response_model.model_json_schema(),
                 system_instruction=system_instruction,
             )
             response = client.models.generate_content(
@@ -159,7 +159,7 @@ class GeminiProvider(BaseProvider):
                 validated = self.parse_structured_response(
                     text,
                     response_model,
-                    parsed=parsed,
+                    parsed=None if text else parsed,
                 )
             except StructuredOutputError as exc:
                 exc.provider = self.name
