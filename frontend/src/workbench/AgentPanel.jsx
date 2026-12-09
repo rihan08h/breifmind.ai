@@ -23,15 +23,51 @@ import {
   watchBuildFiles,
   approveRequirementSummaryRemote,
   autonomousBuildRemote,
+  cancelAgentTaskRemote,
   chatWithCodeAgentRemote,
   fetchAgentTaskRemote,
+  fetchAgentTasksRemote,
   restartBuildProcessRemote,
 } from '../services/api';
 import AgentToolTrace from '../components/AgentToolTrace';
+import { getBuildStatusMessage, shouldShowBuildStatus } from './buildStatus';
 
 const CONFIRM_RE =
   /^(y|yes|yep|yeah|ok|okay|sure|proceed|go ahead|looks good|approve|approved|build|build it|start|continue|confirm|confirmed|do it)[!. ]*$/i;
 const TERMINAL_BUILD_STATUSES = new Set(['COMPLETED', 'FAILED', 'PARTIAL', 'CANCELLED']);
+const ACTIVE_BUILD_STATUSES = new Set(['QUEUED', 'PLANNING', 'RUNNING', 'BUILDING', 'TESTING', 'REPAIRING']);
+
+function taskStorageKey(projectId) {
+  return `briefmind_active_build_${projectId}`;
+}
+
+function saveActiveBuildMeta(projectId, data) {
+  if (!projectId) return;
+  try {
+    if (!data) {
+      sessionStorage.removeItem(taskStorageKey(projectId));
+    } else {
+      sessionStorage.setItem(taskStorageKey(projectId), JSON.stringify(data));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function loadActiveBuildMeta(projectId) {
+  if (!projectId) return null;
+  try {
+    const raw = sessionStorage.getItem(taskStorageKey(projectId));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isTransientPollError(err) {
+  if (!err?.response) return true; // network blip or Axios timeout (ECONNABORTED)
+  return [408, 429, 502, 503, 504].includes(err.response.status);
+}
 
 export default function AgentPanel({ onSwitchProject }) {
   const projects = useAppStore((s) => s.projects);
@@ -100,11 +136,16 @@ export default function AgentPanel({ onSwitchProject }) {
     return () => controller.abort();
   }, [watchedBuild, activeProjectId]);
   const [busyLabel, setBusyLabel] = useState('');
+  const [buildState, setBuildState] = useState('idle'); // idle | submitting | queued | running | reconnecting | completed | failed | cancelled | ready
+  const [activeTaskMeta, setActiveTaskMeta] = useState(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [cancellingTask, setCancellingTask] = useState(false);
   const [error, setError] = useState('');
   const [lastModelUsed, setLastModelUsed] = useState('');
   const [lastSteps, setLastSteps] = useState([]);
   const scrollRef = useRef(null);
   const fileInputRef = useRef(null);
+  const pollAbortRef = useRef(null);
 
   const handleAttachFiles = async (e) => {
     const picked = Array.from(e.target.files || []);
@@ -176,10 +217,31 @@ export default function AgentPanel({ onSwitchProject }) {
     !developmentReady;
 
   useEffect(() => {
+    pollAbortRef.current?.abort?.();
     setLastSteps([]);
     setError('');
     setLastModelUsed('');
+    setBuildState('idle');
+    setActiveTaskMeta(null);
+    setElapsedSec(0);
+    setCancellingTask(false);
   }, [activeProject?.id]);
+
+  // Live elapsed timer while a build task is active
+  useEffect(() => {
+    if (!['submitting', 'queued', 'running', 'reconnecting'].includes(buildState)) {
+      return undefined;
+    }
+    const startedMs = activeTaskMeta?.startedAt
+      ? new Date(activeTaskMeta.startedAt).getTime()
+      : Date.now();
+    const tick = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedMs) / 1000)));
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [buildState, activeTaskMeta?.startedAt]);
 
   const getRequestError = (err) => {
     const detail = err?.response?.data?.detail;
@@ -238,9 +300,218 @@ export default function AgentPanel({ onSwitchProject }) {
     }
   };
 
-  const runAutonomousBuildFlow = async ({ approveFirst = false, customMessage = null } = {}) => {
-    if (!activeProject || busy) return;
+  const monitorBuildTask = async (taskId, projectId, fallbackBuildId) => {
+    pollAbortRef.current?.abort?.();
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
+
     setBusy(true);
+    setBuildState('queued');
+    setWatchedBuild(fallbackBuildId ? { id: fallbackBuildId, project: projectId } : null);
+    let backoffMs = 1500;
+    let consecutivePollErrors = 0;
+    let lastKnownFileCount = 0;
+
+    try {
+      let completedTask = { id: taskId, status: 'QUEUED', events: [] };
+      while (!controller.signal.aborted && !TERMINAL_BUILD_STATUSES.has(completedTask.status)) {
+        try {
+          completedTask = await fetchAgentTaskRemote(taskId);
+          consecutivePollErrors = 0;
+          backoffMs = 1500;
+
+          if (controller.signal.aborted || useAppStore.getState().activeProjectId !== projectId) {
+            return;
+          }
+
+          const taskBuildId = completedTask.build_id || fallbackBuildId;
+          if (taskBuildId && (!watchedBuild || watchedBuild.id !== taskBuildId)) {
+            setWatchedBuild({ id: taskBuildId, project: projectId });
+          }
+
+          const latestEvent = completedTask.events?.at(-1);
+          const nextState =
+            completedTask.status === 'QUEUED'
+              ? 'queued'
+              : TERMINAL_BUILD_STATUSES.has(completedTask.status)
+                ? completedTask.status.toLowerCase()
+                : 'running';
+          setBuildState(nextState);
+          setBusyLabel(
+            latestEvent?.message || completedTask.stage_label || 'Building your application...'
+          );
+          if (completedTask.model_used) setLastModelUsed(completedTask.model_used);
+          setActiveTaskMeta({
+            taskId: completedTask.id,
+            buildId: taskBuildId,
+            status: completedTask.status,
+            stageLabel: completedTask.stage_label || completedTask.status,
+            modelUsed: completedTask.model_used || '',
+            provider: completedTask.provider || '',
+            fileCount: completedTask.file_count || 0,
+            startedAt: completedTask.started_at || completedTask.created_at,
+          });
+
+          if (
+            taskBuildId &&
+            (completedTask.file_count || 0) > lastKnownFileCount
+          ) {
+            lastKnownFileCount = completedTask.file_count || 0;
+            wb.loadBuild(taskBuildId, projectId).catch(() => null);
+          }
+
+          if (TERMINAL_BUILD_STATUSES.has(completedTask.status)) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+        } catch (pollErr) {
+          if (controller.signal.aborted) return;
+          if (isTransientPollError(pollErr) && consecutivePollErrors < 12) {
+            consecutivePollErrors += 1;
+            setBuildState('reconnecting');
+            setBusyLabel(
+              `Connection interrupted — reconnecting to build task (attempt ${consecutivePollErrors})...`
+            );
+            await new Promise((resolve) => setTimeout(resolve, backoffMs));
+            backoffMs = Math.min(10000, Math.round(backoffMs * 1.8));
+            continue;
+          }
+          throw pollErr;
+        }
+      }
+
+      if (controller.signal.aborted) return;
+      saveActiveBuildMeta(projectId, null);
+
+      if (completedTask.status === 'CANCELLED') {
+        setBuildState('cancelled');
+        setError('Build was cancelled. Your approved requirements and existing files were preserved.');
+        return;
+      }
+      if (completedTask.status !== 'COMPLETED') {
+        setBuildState('failed');
+        throw new Error(completedTask.error || `Build ended with status ${completedTask.status}.`);
+      }
+
+      const res = completedTask.result;
+      if (!res) {
+        setBuildState('failed');
+        throw new Error('The build completed without returning its result.');
+      }
+      if (!res.workspace_sync?.complete || !res.application_ready) {
+        setBuildState('completed');
+        throw new Error('The build did not complete workspace and preview verification.');
+      }
+
+      const requestModel = res.model_used || res.build?.model_used;
+      if (requestModel) setLastModelUsed(requestModel);
+      if (res.project) upsertProject(res.project);
+      await loadProjectIntelligence(projectId);
+      if (Array.isArray(res.steps)) setLastSteps(res.steps);
+
+      const resolvedBuildId = res.build?.id || fallbackBuildId;
+      if (resolvedBuildId) {
+        const syncedBuild = await wb.loadBuild(resolvedBuildId, projectId);
+        if (useAppStore.getState().activeProjectId !== projectId) return;
+        const syncedFiles = new Set(syncedBuild.files || []);
+        if (
+          !(res.build?.files || []).length ||
+          !(res.build.files || []).every((file) => syncedFiles.has(file))
+        ) {
+          wb.setRuntimeStatus(null);
+          setBuildState('failed');
+          throw new Error('The generated workspace files could not be synchronized to the editor.');
+        }
+        if (res.runtime) {
+          wb.setRuntimeStatus(res.runtime);
+        }
+        if (res.build?.files?.length > 0) {
+          const entry =
+            res.build.files.find((f) => f.endsWith('index.html')) ||
+            res.build.files.find((f) => !f.startsWith('docs/')) ||
+            res.build.files[0];
+          await wb.openFile(resolvedBuildId, entry);
+          if (useAppStore.getState().activeProjectId !== projectId) return;
+        }
+        if (res.runtime?.running) {
+          wb.openPreview(resolvedBuildId);
+        }
+      }
+      setBuildState('ready');
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setBuildState('failed');
+        setError(getRequestError(err));
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setWatchedBuild(null);
+        setBusy(false);
+        setBusyLabel('');
+        setCancellingTask(false);
+      }
+    }
+  };
+
+  // Auto-resume active build monitoring after browser refresh or project switch
+  useEffect(() => {
+    if (!activeProject?.id) return;
+    let cancelled = false;
+    (async () => {
+      const saved = loadActiveBuildMeta(activeProject.id);
+      if (saved?.taskId) {
+        if (!cancelled) {
+          monitorBuildTask(saved.taskId, activeProject.id, saved.buildId || null);
+        }
+        return;
+      }
+      try {
+        const res = await fetchAgentTasksRemote(activeProject.id);
+        const tasks = res?.tasks || [];
+        const active = tasks.find(
+          (t) => t.mode === 'execution' && ACTIVE_BUILD_STATUSES.has(t.status)
+        );
+        if (!cancelled && active) {
+          saveActiveBuildMeta(activeProject.id, {
+            taskId: active.id,
+            buildId: active.build_id,
+            startedAt: active.started_at || active.created_at,
+          });
+          monitorBuildTask(active.id, activeProject.id, active.build_id || null);
+        }
+      } catch {
+        // ignore passive recovery check failure
+      }
+    })();
+    return () => {
+      cancelled = true;
+      pollAbortRef.current?.abort?.();
+    };
+  }, [activeProject?.id]);
+
+  const handleCancelBuild = async () => {
+    const taskId = activeTaskMeta?.taskId;
+    if (!taskId || cancellingTask) return;
+    setCancellingTask(true);
+    try {
+      await cancelAgentTaskRemote(taskId);
+      setBusyLabel('Cancelling build...');
+    } catch (err) {
+      setError(getRequestError(err));
+      setCancellingTask(false);
+    }
+  };
+
+  const runAutonomousBuildFlow = async ({ approveFirst = false, customMessage = null } = {}) => {
+    if (
+      !activeProject ||
+      busy ||
+      ['submitting', 'queued', 'running', 'reconnecting'].includes(buildState)
+    ) {
+      return;
+    }
+    setBusy(true);
+    setBuildState('submitting');
     setError('');
     setLastSteps([]);
     wb.setRuntimeStatus(null);
@@ -255,7 +526,7 @@ export default function AgentPanel({ onSwitchProject }) {
         await loadProjectIntelligence(activeProject.id);
       }
 
-      setBusyLabel('Creating your application and starting live preview...');
+      setBusyLabel('Submitting build request...');
       const currentBuild = wb.builds.find((b) => b.id === wb.activeBuildId);
       const validBuildId =
         currentBuild && currentBuild.linked_project_id === activeProject.id
@@ -265,70 +536,68 @@ export default function AgentPanel({ onSwitchProject }) {
         validBuildId ||
         (await wb.ensureWorkspaceForProject(activeProject.id, activeProject.title))?.id;
 
-      setWatchedBuild({ id: targetBuild, project: activeProject.id });
-      const buildTask = await autonomousBuildRemote(activeProject.id, {
+      // Reuse or generate stable idempotency key for this logical build request
+      const existingMeta = loadActiveBuildMeta(activeProject.id);
+      const idempotencyKey =
+        existingMeta?.idempotencyKey ||
+        `bm-${activeProject.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      saveActiveBuildMeta(activeProject.id, {
+        idempotencyKey,
         buildId: targetBuild,
-        message: customMessage,
-        startPreview: true,
+        startedAt: new Date().toISOString(),
       });
-      if (!buildTask.task_id) {
+
+      let buildTask = null;
+      try {
+        buildTask = await autonomousBuildRemote(activeProject.id, {
+          buildId: targetBuild,
+          message: customMessage,
+          startPreview: true,
+          idempotencyKey,
+        });
+      } catch (submitErr) {
+        // If submission itself timed out, check backend tasks before failing (never duplicate!)
+        if (isTransientPollError(submitErr)) {
+          const listRes = await fetchAgentTasksRemote(activeProject.id).catch(() => null);
+          const match = (listRes?.tasks || []).find(
+            (t) =>
+              t.idempotency_key === `${activeProject.id}:${idempotencyKey}` ||
+              ACTIVE_BUILD_STATUSES.has(t.status)
+          );
+          if (match) {
+            buildTask = {
+              task_id: match.id,
+              build_id: match.build_id || targetBuild,
+              status: match.status,
+            };
+          } else {
+            throw submitErr;
+          }
+        } else {
+          throw submitErr;
+        }
+      }
+
+      if (!buildTask?.task_id) {
         throw new Error('The backend did not return a build task ID.');
       }
 
-      let completedTask = buildTask;
-      while (!TERMINAL_BUILD_STATUSES.has(completedTask.status)) {
-        const latestEvent = completedTask.events?.at(-1);
-        setBusyLabel(latestEvent?.message || 'Building your application...');
-        await new Promise((resolve) => setTimeout(resolve, 1500));
-        completedTask = await fetchAgentTaskRemote(buildTask.task_id);
-      }
-      if (completedTask.status !== 'COMPLETED') {
-        throw new Error(completedTask.error || `Build ended with status ${completedTask.status}.`);
-      }
-      const res = completedTask.result;
-      if (!res) {
-        throw new Error('The build completed without returning its result.');
-      }
-      if (!res.workspace_sync?.complete || !res.application_ready) {
-        throw new Error('The build did not complete workspace and preview verification.');
-      }
-      const requestModel = res.model_used || res.build?.model_used;
-      if (requestModel) setLastModelUsed(requestModel);
+      saveActiveBuildMeta(activeProject.id, {
+        taskId: buildTask.task_id,
+        buildId: buildTask.build_id || targetBuild,
+        idempotencyKey,
+        startedAt: new Date().toISOString(),
+      });
 
-      if (res.project) upsertProject(res.project);
-      await loadProjectIntelligence(activeProject.id);
-      if (Array.isArray(res.steps)) setLastSteps(res.steps);
-
-      const resolvedBuildId = res.build?.id || targetBuild;
-      if (resolvedBuildId) {
-        const syncedBuild = await wb.loadBuild(resolvedBuildId, activeProject.id);
-        if (useAppStore.getState().activeProjectId !== activeProject.id) return;
-        const syncedFiles = new Set(syncedBuild.files || []);
-        if (
-          !(res.build?.files || []).length ||
-          !(res.build.files || []).every((file) => syncedFiles.has(file))
-        ) {
-          wb.setRuntimeStatus(null);
-          throw new Error('The generated workspace files could not be synchronized to the editor.');
-        }
-        if (res.runtime) {
-          wb.setRuntimeStatus(res.runtime);
-        }
-        if (res.build?.files?.length > 0) {
-          const entry =
-            res.build.files.find((f) => f.endsWith('index.html')) ||
-            res.build.files.find((f) => !f.startsWith('docs/')) ||
-            res.build.files[0];
-          await wb.openFile(resolvedBuildId, entry);
-          if (useAppStore.getState().activeProjectId !== activeProject.id) return;
-        }
-        if (res.runtime?.running) {
-          wb.openPreview(resolvedBuildId);
-        }
-      }
+      await monitorBuildTask(
+        buildTask.task_id,
+        activeProject.id,
+        buildTask.build_id || targetBuild
+      );
     } catch (err) {
+      saveActiveBuildMeta(activeProject.id, null);
+      setBuildState('failed');
       setError(getRequestError(err));
-    } finally {
       setWatchedBuild(null);
       setBusy(false);
       setBusyLabel('');
@@ -483,6 +752,15 @@ export default function AgentPanel({ onSwitchProject }) {
         {error && (
           <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-300">
             {error}
+            {buildState === 'failed' && developmentReady && (
+              <button
+                type="button"
+                onClick={() => runAutonomousBuildFlow({ approveFirst: false })}
+                className="ml-2 underline underline-offset-2"
+              >
+                Retry build
+              </button>
+            )}
           </div>
         )}
 
@@ -608,16 +886,22 @@ export default function AgentPanel({ onSwitchProject }) {
         )}
 
         {/* Verified & Ready / Built Action */}
-        {activeProject && !activeQuestion && developmentReady && !busy && (
+        {shouldShowBuildStatus({
+          activeProject,
+          activeQuestion,
+          developmentReady,
+          busy,
+          buildState,
+        }) && (
           <div className="rounded-lg border border-emerald-500/30 bg-[var(--bm-composer)] p-3 space-y-2">
             <div className="flex items-center gap-2 text-[12px] font-medium text-emerald-400">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
               <span>
-                {applicationReady
-                  ? 'Application ready — ask for any changes below'
-                  : hasBuiltApp
-                    ? 'Build generated; preview is not verified yet'
-                    : 'Requirements confirmed and ready to build'}
+                {getBuildStatusMessage({
+                  applicationReady,
+                  hasBuiltApp,
+                  runtimeStatus: wb.runtimeStatus,
+                })}
               </span>
             </div>
             {!applicationReady ? (
@@ -680,9 +964,47 @@ export default function AgentPanel({ onSwitchProject }) {
         )}
 
         {busy && (
-          <div className="flex items-center gap-2 px-1 text-[11.5px] text-[var(--bm-text-muted)]">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--bm-accent)]" />
-            <span>{busyLabel || 'Working...'}</span>
+          <div className="rounded-lg border border-[var(--bm-border-strong)] bg-[var(--bm-composer)] p-2.5 space-y-1.5 text-[11.5px]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2 text-[var(--bm-text-bright)]">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--bm-accent)]" />
+                <span className="truncate font-medium">
+                  {activeTaskMeta?.stageLabel || busyLabel || 'Working...'}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {['submitting', 'queued', 'running', 'reconnecting'].includes(buildState) && (
+                  <span className="font-mono text-[10.5px] text-[var(--bm-text-muted)]">
+                    {elapsedSec}s
+                  </span>
+                )}
+                {activeTaskMeta?.taskId &&
+                  ['queued', 'running', 'reconnecting'].includes(buildState) && (
+                    <button
+                      type="button"
+                      disabled={cancellingTask}
+                      onClick={handleCancelBuild}
+                      className="rounded border border-rose-500/40 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/10 disabled:opacity-40"
+                    >
+                      {cancellingTask ? 'Cancelling...' : 'Cancel'}
+                    </button>
+                  )}
+              </div>
+            </div>
+            <div className="text-[11px] text-[var(--bm-text-secondary)]">
+              {busyLabel || 'Processing...'}
+            </div>
+            {(activeTaskMeta?.modelUsed || (activeTaskMeta?.fileCount || 0) > 0 || buildState === 'reconnecting') && (
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--bm-text-muted)]">
+                {activeTaskMeta?.modelUsed && <span>model: {activeTaskMeta.modelUsed}</span>}
+                {(activeTaskMeta?.fileCount || 0) > 0 && (
+                  <span>files: {activeTaskMeta.fileCount}</span>
+                )}
+                {buildState === 'reconnecting' && (
+                  <span className="text-amber-400">reconnecting…</span>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
