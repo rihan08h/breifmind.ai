@@ -1771,7 +1771,7 @@ def _autonomous_build_prompt(project: ProjectRecord, user_message: Optional[str]
         'do not force a fixed template or file list. Implement every approved core workflow '
         'and required screen, not just a package manifest or mock landing page. '
         'You already have all approved requirements above — do NOT call get_project_context or get_brief_sections. '
-        'Prefer `write_multiple_project_files` to batch core source files together in minimal turns so generation finishes quickly. '
+        'Publish each complete source file one by one with `write_project_file` as it is ready so the user can see live progress in the Explorer. '
         'Confirm that the application entry point and any package-script entry points exist, and continue until the requested implementation '
         'is complete. Never claim files or checks that were not completed.'
     )
@@ -2031,12 +2031,54 @@ async def _run_autonomous_build_task(
                 linked_project_id=project.id,
             )
 
-        result, generation_resumed = await _generate_with_timeout_recovery(
-            prompt=prompt,
-            build_id=target_build_id,
-            project_id=project.id,
-            on_resume=resume_generation,
+        pre_workspace = AgentWorkspace(
+            target_build_id,
+            linked_project_id=project_id,
+            persist=True,
         )
+        existing_pre_files = pre_workspace.list_files()
+        pre_validation_errors = (
+            _validate_generated_workspace(pre_workspace) if existing_pre_files else ['empty']
+        )
+
+        # Safe continuation: if the workspace already contains a complete, valid generated app
+        # (e.g., recovered after a post-generation error) and no new edit prompt was supplied,
+        # preserve all existing files and proceed directly to workspace sync, E2B startup & health verification.
+        if existing_pre_files and not pre_validation_errors and not (user_message or '').strip():
+            update_agent_task_status(
+                db,
+                task_id,
+                status='BUILDING',
+                stage_code='validating_files',
+                stage_label='Continuing from preserved workspace',
+                message=f'Preserved {len(existing_pre_files)} existing file(s); validating and syncing workspace...',
+                plan_artifact_id=artifact['id'],
+                file_count=len(existing_pre_files),
+                build_id=target_build_id,
+            )
+            result = {
+                'build_id': target_build_id,
+                'project_id': target_build_id,
+                'linked_project_id': project.id,
+                'answer': f'Continued from {len(existing_pre_files)} preserved workspace files.',
+                'files': existing_pre_files,
+                'tool_trace': [],
+                'model_used': 'preserved-workspace',
+            }
+            generation_resumed = True
+        elif existing_pre_files and not (user_message or '').strip():
+            result = await resume_generation(
+                '; '.join(pre_validation_errors),
+                existing_pre_files,
+            )
+            generation_resumed = True
+        else:
+            result, generation_resumed = await _generate_with_timeout_recovery(
+                prompt=prompt,
+                build_id=target_build_id,
+                project_id=project.id,
+                on_resume=resume_generation,
+            )
         if is_task_cancelled(db, task_id):
             return
 
