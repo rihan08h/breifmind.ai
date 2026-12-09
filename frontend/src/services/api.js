@@ -1,6 +1,12 @@
 import axios from 'axios';
 
 export const DEFAULT_BACKEND_URL = 'http://localhost:8000';
+export const TIMEOUT_DEFAULT_MS = 30000;
+export const TIMEOUT_AUTH_MS = 45000;
+export const TIMEOUT_BUILD_SUBMIT_MS = 30000;
+export const TIMEOUT_TASK_POLL_MS = 15000;
+export const TIMEOUT_AI_DISCOVERY_MS = 90000;
+export const TIMEOUT_CODE_CHAT_MS = 120000;
 let accessToken = null;
 let refreshRequest = null;
 
@@ -13,7 +19,7 @@ export function getBackendBaseUrl() {
 }
 
 export const apiClient = axios.create({
-  timeout: 15000,
+  timeout: TIMEOUT_DEFAULT_MS,
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
@@ -82,12 +88,20 @@ export function getAccessToken() {
 }
 
 export async function registerUserRemote({ email, name, password }) {
-  const res = await apiClient.post('/api/auth/register', { email, name, password });
+  const res = await apiClient.post(
+    '/api/auth/register',
+    { email, name, password },
+    { timeout: TIMEOUT_AUTH_MS }
+  );
   return res.data;
 }
 
 export async function loginUserRemote({ email, password }) {
-  const res = await apiClient.post('/api/auth/login', { email, password });
+  const res = await apiClient.post(
+    '/api/auth/login',
+    { email, password },
+    { timeout: TIMEOUT_AUTH_MS }
+  );
   return res.data;
 }
 
@@ -579,12 +593,15 @@ export async function revertBuildFileRemote(buildId, path) {
 export async function fetchAgentTasksRemote(projectId = null) {
   const res = await apiClient.get('/api/tasks', {
     params: projectId ? { project_id: projectId } : {},
+    timeout: TIMEOUT_TASK_POLL_MS,
   });
   return res.data;
 }
 
 export async function fetchAgentTaskRemote(taskId) {
-  const res = await apiClient.get(`/api/tasks/${encodeURIComponent(taskId)}`);
+  const res = await apiClient.get(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    timeout: TIMEOUT_TASK_POLL_MS,
+  });
   return res.data;
 }
 
@@ -613,15 +630,18 @@ export async function approveRequirementSummaryRemote(projectId, note = '') {
 
 export async function autonomousBuildRemote(
   projectId,
-  { buildId = null, message = null, startPreview = true } = {}
+  { buildId = null, message = null, startPreview = true, idempotencyKey = null } = {}
 ) {
+  const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {};
   const res = await apiClient.post(
     `/api/projects/${encodeURIComponent(projectId)}/autonomous-build`,
     {
       build_id: buildId || null,
       message: message || null,
       start_preview: startPreview,
-    }
+      idempotency_key: idempotencyKey || null,
+    },
+    { timeout: TIMEOUT_BUILD_SUBMIT_MS, headers }
   );
   return res.data;
 }
