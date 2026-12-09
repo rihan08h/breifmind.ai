@@ -300,6 +300,7 @@ def process_interview_answer(
         'target_req_id': question.target_req_id,
         'category': question.category,
         'prompt': question.prompt,
+        'offered_options': question.options,
     }
     model_usage: list[str] = []
     draft = _generate_structured(
