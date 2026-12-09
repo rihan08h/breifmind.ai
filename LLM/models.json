@@ -49,7 +49,7 @@
       "model_name": "gemini-3.5-flash-lite",
       "use_provider_override": false,
       "capabilities": ["discovery", "brief", "architecture", "frontend", "backend", "review", "repair", "general"],
-      "complexity": "medium",
+      "complexity": "high",
       "cost_per_1m_input": 0.05,
       "cost_per_1m_output": 0.15,
       "context_window": 1000000,

@@ -544,16 +544,15 @@ class ModelRouter:
                 status_code=503,
             )
 
-        model_attempt_timeout = max(
-            0.1,
-            self.request_timeout_seconds
-            / max(1, min(len(candidates), 3))
-            / max(1, self.max_retries_per_model + 1),
-        )
+        # Give each coding-agent turn enough budget (45s) to emit full source files without premature 8s cutoffs,
+        # and cap failover chain to the top 3 healthy candidates so total turn time stays well under the 170s cap.
+        top_candidates = candidates[:3]
+        model_attempt_timeout = max(35.0, min(55.0, self.request_timeout_seconds * 1.8))
+        coding_token_budget = max(8192, _TASK_OUTPUT_TOKEN_BUDGETS.get(task, 8192))
         model_runnables = []
         model_usage: dict[str, str] = {}
         creation_errors: list[ProviderError] = []
-        for model_spec, _score in candidates:
+        for model_spec, _score in top_candidates:
             provider_spec = self.registry.providers[model_spec.provider]
             try:
                 api_key = provider_spec.resolve_api_key()
@@ -565,7 +564,7 @@ class ModelRouter:
                         google_api_key=api_key,
                         temperature=temperature,
                         timeout=model_attempt_timeout,
-                        max_output_tokens=_TASK_OUTPUT_TOKEN_BUDGETS.get(task, 4096),
+                        max_output_tokens=coding_token_budget,
                         max_retries=0,
                     )
                 else:
@@ -577,7 +576,7 @@ class ModelRouter:
                         base_url=provider_spec.resolve_base_url(),
                         temperature=temperature,
                         timeout=model_attempt_timeout,
-                        max_tokens=_TASK_OUTPUT_TOKEN_BUDGETS.get(task, 4096),
+                        max_tokens=coding_token_budget,
                         max_retries=0,
                     )
                 bound_model = chat_model.bind_tools(tools)
