@@ -7,7 +7,13 @@ from typing import Optional, Type
 
 from pydantic import BaseModel
 
-from .base import BaseProvider, LLMResponse, ProviderError, classify_provider_error
+from .base import (
+    BaseProvider,
+    LLMResponse,
+    ProviderError,
+    StructuredOutputError,
+    classify_provider_error,
+)
 
 
 class OpenAICompatibleProvider(BaseProvider):
@@ -16,7 +22,7 @@ class OpenAICompatibleProvider(BaseProvider):
         self._api_key = api_key
         self._base_url = base_url
 
-    def _client(self):
+    def _client(self, timeout_seconds: Optional[float] = None):
         try:
             from openai import OpenAI
         except ImportError as exc:
@@ -28,7 +34,7 @@ class OpenAICompatibleProvider(BaseProvider):
         return OpenAI(
             api_key=self._api_key,
             base_url=self._base_url,
-            timeout=25.0,
+            timeout=max(0.1, timeout_seconds or 25.0),
             max_retries=0,
         )
 
@@ -47,8 +53,9 @@ class OpenAICompatibleProvider(BaseProvider):
         system_instruction: Optional[str] = None,
         temperature: float = 0.2,
         max_output_tokens: int = 4096,
+        timeout_seconds: Optional[float] = None,
     ) -> LLMResponse:
-        client = self._client()
+        client = self._client(timeout_seconds)
         started = time.perf_counter()
         try:
             completion = client.chat.completions.create(
@@ -88,9 +95,12 @@ class OpenAICompatibleProvider(BaseProvider):
         system_instruction: Optional[str] = None,
         temperature: float = 0.2,
         max_output_tokens: int = 8192,
+        timeout_seconds: Optional[float] = None,
+        structured_mode: str = 'json_object',
     ) -> LLMResponse:
-        client = self._client()
-        schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False)
+        client = self._client(timeout_seconds)
+        schema = self.openai_json_schema(response_model)
+        schema_json = json.dumps(schema, ensure_ascii=False)
         guarded_system = (
             (system_instruction + '\n\n' if system_instruction else '')
             + 'Respond ONLY with valid JSON matching this JSON Schema:\n'
@@ -98,16 +108,43 @@ class OpenAICompatibleProvider(BaseProvider):
         )
         started = time.perf_counter()
         try:
+            request_options = {}
+            if structured_mode == 'json_schema':
+                request_options['response_format'] = {
+                    'type': 'json_schema',
+                    'json_schema': {
+                        'name': response_model.__name__.lower(),
+                        'strict': True,
+                        'schema': schema,
+                    },
+                }
+            else:
+                request_options['response_format'] = {'type': 'json_object'}
             completion = client.chat.completions.create(
                 model=model,
                 messages=self._build_messages(prompt, guarded_system),
                 temperature=temperature,
                 max_tokens=max_output_tokens,
-                response_format={'type': 'json_object'},
+                **request_options,
             )
             latency_ms = round((time.perf_counter() - started) * 1000, 1)
-            text = (completion.choices[0].message.content or '').strip()
-            validated = response_model.model_validate_json(text)
+            choice = completion.choices[0]
+            text = (choice.message.content or '').strip()
+            finish_reason = str(getattr(choice, 'finish_reason', '') or '').lower()
+            if finish_reason in {'length', 'max_tokens', 'max_output_tokens'}:
+                raise StructuredOutputError(
+                    error_details=[{'path': '$', 'type': 'response_truncated'}],
+                    raw_output=text,
+                    truncated=True,
+                    provider=self.name,
+                    model=model,
+                )
+            try:
+                validated = self.parse_structured_response(text, response_model)
+            except StructuredOutputError as exc:
+                exc.provider = self.name
+                exc.model = model
+                raise
             usage = getattr(completion, 'usage', None)
             return LLMResponse(
                 text=text,
@@ -117,7 +154,10 @@ class OpenAICompatibleProvider(BaseProvider):
                 prompt_tokens=getattr(usage, 'prompt_tokens', None),
                 output_tokens=getattr(usage, 'completion_tokens', None),
                 parsed=validated,
+                raw_meta={'finish_reason': finish_reason} if finish_reason else {},
             )
+        except StructuredOutputError:
+            raise
         except ProviderError:
             raise
         except Exception as exc:  # noqa: BLE001

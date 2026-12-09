@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import json
 import re
 from typing import Any, Optional, Type
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 
 class ProviderError(RuntimeError):
@@ -26,6 +27,39 @@ class ProviderError(RuntimeError):
         self.model = model
         self.status_code = status_code
         self.retryable = retryable
+
+
+class StructuredOutputError(ProviderError):
+    """A model responded, but its output did not satisfy the requested schema."""
+
+    def __init__(
+        self,
+        *,
+        error_details: list[dict[str, str]],
+        raw_output: str = '',
+        truncated: bool = False,
+        provider: str = '',
+        model: str = '',
+        provider_failure: str = '',
+        status_code: int = 422,
+    ):
+        self.error_details = error_details[:8]
+        self.raw_output = raw_output
+        self.truncated = truncated
+        summary = '; '.join(
+            f'{item["path"]} ({item["type"]})' for item in self.error_details
+        ) or '$ (invalid_structured_output)'
+        if truncated:
+            summary = f'$ (response_truncated); {summary}'
+        if provider_failure:
+            summary += f'; provider fallback failed ({provider_failure})'
+        super().__init__(
+            f'Structured response validation failed: {summary}.',
+            provider=provider,
+            model=model,
+            status_code=status_code,
+            retryable=False,
+        )
 
 
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -100,6 +134,7 @@ class BaseProvider(ABC):
         system_instruction: Optional[str] = None,
         temperature: float = 0.2,
         max_output_tokens: int = 4096,
+        timeout_seconds: Optional[float] = None,
     ) -> LLMResponse:
         raise NotImplementedError
 
@@ -113,8 +148,102 @@ class BaseProvider(ABC):
         system_instruction: Optional[str] = None,
         temperature: float = 0.2,
         max_output_tokens: int = 8192,
+        timeout_seconds: Optional[float] = None,
+        structured_mode: str = 'json_object',
     ) -> LLMResponse:
         raise NotImplementedError
+
+    @staticmethod
+    def parse_structured_response(
+        text: str,
+        response_model: Type[BaseModel],
+        *,
+        parsed: Any = None,
+    ) -> BaseModel:
+        """Parse conservative JSON formatting variants and preserve safe schema diagnostics."""
+        raw_output = text or ''
+        value = parsed
+        if not raw_output and parsed is not None:
+            try:
+                raw_output = json.dumps(
+                    parsed.model_dump() if isinstance(parsed, BaseModel) else parsed,
+                    ensure_ascii=False,
+                )
+            except (TypeError, ValueError):
+                raw_output = ''
+        if value is None:
+            candidate = raw_output.strip().lstrip('\ufeff').strip()
+            if candidate.startswith('```') and candidate.endswith('```'):
+                first_newline = candidate.find('\n')
+                if first_newline < 0:
+                    candidate = ''
+                else:
+                    fence_label = candidate[3:first_newline].strip().lower()
+                    if fence_label not in ('', 'json'):
+                        candidate = ''
+                    else:
+                        candidate = candidate[first_newline + 1:-3].strip()
+            def reject_constant(_value: str) -> None:
+                raise ValueError('Non-standard JSON constant.')
+
+            def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                result: dict[str, Any] = {}
+                for key, item in pairs:
+                    if key in result:
+                        raise ValueError('Duplicate JSON object key.')
+                    result[key] = item
+                return result
+
+            try:
+                value = json.loads(
+                    candidate,
+                    parse_constant=reject_constant,
+                    object_pairs_hook=reject_duplicate_keys,
+                )
+            except (json.JSONDecodeError, TypeError, ValueError):
+                raise StructuredOutputError(
+                    error_details=[{'path': '$', 'type': 'json_invalid'}],
+                    raw_output=raw_output,
+                ) from None
+
+        try:
+            return response_model.model_validate(value)
+        except ValidationError as exc:
+            details = []
+            for error in exc.errors(include_input=False, include_url=False)[:8]:
+                error_type = str(error.get('type', 'validation_error'))
+                location = error.get('loc', ())
+                if error_type == 'extra_forbidden':
+                    parent_path = '.'.join(str(part) for part in location[:-1])
+                    path = f'{parent_path}.<extra>' if parent_path else '$'
+                else:
+                    path = '.'.join(str(part) for part in location) or '$'
+                details.append({'path': path, 'type': error_type})
+            raise StructuredOutputError(
+                error_details=details,
+                raw_output=raw_output,
+            ) from None
+
+    @staticmethod
+    def openai_json_schema(response_model: Type[BaseModel]) -> dict[str, Any]:
+        """Adapt Pydantic's schema to the strict subset used by OpenAI JSON-schema mode."""
+        schema = response_model.model_json_schema()
+
+        def adapt(node: Any) -> None:
+            if isinstance(node, dict):
+                node.pop('default', None)
+                if node.get('type') == 'object':
+                    properties = node.get('properties', {})
+                    node['additionalProperties'] = False
+                    node['required'] = list(properties)
+                for child in node.values():
+                    adapt(child)
+            elif isinstance(node, list):
+                for child in node:
+                    adapt(child)
+
+        adapt(schema)
+        return schema
 
     def probe(self, model: str) -> dict[str, Any]:
         """Run a minimal real inference probe."""

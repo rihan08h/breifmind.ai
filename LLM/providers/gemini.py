@@ -6,7 +6,13 @@ from typing import Optional, Type
 
 from pydantic import BaseModel
 
-from .base import BaseProvider, LLMResponse, ProviderError, classify_provider_error
+from .base import (
+    BaseProvider,
+    LLMResponse,
+    ProviderError,
+    StructuredOutputError,
+    classify_provider_error,
+)
 
 
 class GeminiProvider(BaseProvider):
@@ -15,7 +21,7 @@ class GeminiProvider(BaseProvider):
     def __init__(self, api_key: str):
         self._api_key = api_key
 
-    def _client(self):
+    def _client(self, timeout_seconds: Optional[float] = None):
         try:
             from google import genai
             from google.genai import types
@@ -25,7 +31,14 @@ class GeminiProvider(BaseProvider):
                 provider=self.name,
                 status_code=503,
             ) from exc
-        return genai.Client(api_key=self._api_key, http_options=types.HttpOptions(timeout=25_000))
+        timeout_ms = int(max(0.1, timeout_seconds or 25.0) * 1000)
+        return genai.Client(
+            api_key=self._api_key,
+            http_options=types.HttpOptions(
+                timeout=timeout_ms,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
 
     def list_models(self) -> list[str]:
         client = self._client()
@@ -57,10 +70,11 @@ class GeminiProvider(BaseProvider):
         system_instruction: Optional[str] = None,
         temperature: float = 0.2,
         max_output_tokens: int = 4096,
+        timeout_seconds: Optional[float] = None,
     ) -> LLMResponse:
         from google.genai import types
 
-        client = self._client()
+        client = self._client(timeout_seconds)
         started = time.perf_counter()
         try:
             config = types.GenerateContentConfig(
@@ -103,10 +117,12 @@ class GeminiProvider(BaseProvider):
         system_instruction: Optional[str] = None,
         temperature: float = 0.2,
         max_output_tokens: int = 8192,
+        timeout_seconds: Optional[float] = None,
+        structured_mode: str = 'native_schema',
     ) -> LLMResponse:
         from google.genai import types
 
-        client = self._client()
+        client = self._client(timeout_seconds)
         started = time.perf_counter()
         try:
             config = types.GenerateContentConfig(
@@ -125,19 +141,30 @@ class GeminiProvider(BaseProvider):
             usage = getattr(response, 'usage_metadata', None)
             parsed = getattr(response, 'parsed', None)
             text = (getattr(response, 'text', None) or '').strip()
-            if isinstance(parsed, response_model):
-                validated = parsed
-            elif parsed is not None:
-                validated = response_model.model_validate(parsed)
-            elif text:
-                validated = response_model.model_validate_json(text)
-            else:
-                raise ProviderError(
-                    'Empty structured response from Gemini.',
+            candidates = getattr(response, 'candidates', None) or []
+            finish_reason = (
+                str(getattr(candidates[0], 'finish_reason', '')).upper()
+                if candidates
+                else ''
+            )
+            if 'MAX_TOKEN' in finish_reason or 'MAX_OUTPUT' in finish_reason:
+                raise StructuredOutputError(
+                    error_details=[{'path': '$', 'type': 'response_truncated'}],
+                    raw_output=text,
+                    truncated=True,
                     provider=self.name,
                     model=model,
-                    retryable=True,
                 )
+            try:
+                validated = self.parse_structured_response(
+                    text,
+                    response_model,
+                    parsed=parsed,
+                )
+            except StructuredOutputError as exc:
+                exc.provider = self.name
+                exc.model = model
+                raise
             return LLMResponse(
                 text=text or validated.model_dump_json(),
                 provider=self.name,
@@ -146,7 +173,10 @@ class GeminiProvider(BaseProvider):
                 prompt_tokens=getattr(usage, 'prompt_token_count', None),
                 output_tokens=getattr(usage, 'candidates_token_count', None),
                 parsed=validated,
+                raw_meta={'finish_reason': finish_reason} if finish_reason else {},
             )
+        except StructuredOutputError:
+            raise
         except ProviderError:
             raise
         except Exception as exc:  # noqa: BLE001
