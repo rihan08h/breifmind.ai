@@ -331,7 +331,10 @@ export async function discoverProjectPromptRemote(projectId, prompt) {
     { prompt },
     { timeout: 120000 }
   );
-  return res.data;
+  return {
+    ...res.data,
+    _model_used: res.headers?.['x-briefmind-model'] || '',
+  };
 }
 
 export async function analyzePromptRemote({
@@ -352,7 +355,10 @@ export async function analyzePromptRemote({
     },
     { timeout: 120000 }
   );
-  return res.data;
+  return {
+    ...res.data,
+    _model_used: res.headers?.['x-briefmind-model'] || '',
+  };
 }
 
 export async function deleteProjectRemote(projectId) {
@@ -369,7 +375,10 @@ export async function answerQuestionRemote(projectId, questionId, answer) {
     },
     { timeout: 120000 }
   );
-  return res.data;
+  return {
+    ...res.data,
+    _model_used: res.headers?.['x-briefmind-model'] || '',
+  };
 }
 
 export async function createRequirementRemote(projectId, payload) {

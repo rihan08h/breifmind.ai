@@ -57,6 +57,7 @@ export default function AgentPanel({ onSwitchProject }) {
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState('');
   const [error, setError] = useState('');
+  const [lastModelUsed, setLastModelUsed] = useState('');
   const [lastSteps, setLastSteps] = useState([]);
   const scrollRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -120,7 +121,7 @@ export default function AgentPanel({ onSwitchProject }) {
   const applicationReady = Boolean(
     developmentReady && hasBuiltApp && previewHealthy
   );
-  const activeModel = capabilities?.ai?.active_model || 'unconfigured';
+  const activeModel = lastModelUsed || capabilities?.ai?.active_model || 'unconfigured';
 
   const awaitingUserConfirmation =
     Boolean(activeProject) &&
@@ -133,7 +134,17 @@ export default function AgentPanel({ onSwitchProject }) {
   useEffect(() => {
     setLastSteps([]);
     setError('');
+    setLastModelUsed('');
   }, [activeProject?.id]);
+
+  const getRequestError = (err) => {
+    const detail = err?.response?.data?.detail;
+    const message = typeof detail === 'string' ? detail : detail?.message || err.message;
+    if (message?.includes('Structured response validation failed')) {
+      return `${message} No project changes were saved. Try again; if it persists, contact support with the field path and error type above.`;
+    }
+    return message;
+  };
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -154,10 +165,11 @@ export default function AgentPanel({ onSwitchProject }) {
     setBusyLabel('Thinking...');
     setError('');
     try {
-      await answerQuestion(activeProject.id, activeQuestion.id, answerText);
+      const updatedProject = await answerQuestion(activeProject.id, activeQuestion.id, answerText);
+      if (updatedProject?._model_used) setLastModelUsed(updatedProject._model_used);
       await loadProjectIntelligence(activeProject.id);
     } catch (err) {
-      setError(err?.response?.data?.detail || err.message);
+      setError(getRequestError(err));
     } finally {
       setBusy(false);
       setBusyLabel('');
@@ -217,6 +229,8 @@ export default function AgentPanel({ onSwitchProject }) {
       if (!res.workspace_sync?.complete || !res.application_ready) {
         throw new Error('The build did not complete workspace and preview verification.');
       }
+      const requestModel = res.model_used || res.build?.model_used;
+      if (requestModel) setLastModelUsed(requestModel);
 
       if (res.project) upsertProject(res.project);
       await loadProjectIntelligence(activeProject.id);
@@ -250,8 +264,7 @@ export default function AgentPanel({ onSwitchProject }) {
         }
       }
     } catch (err) {
-      const detail = err?.response?.data?.detail;
-      setError(typeof detail === 'string' ? detail : detail?.message || err.message);
+      setError(getRequestError(err));
     } finally {
       setBusy(false);
       setBusyLabel('');
@@ -287,13 +300,15 @@ export default function AgentPanel({ onSwitchProject }) {
         setBusyLabel('Understanding your project...');
         const created = await analyzePrompt({ prompt: text });
         await onSwitchProject(created.id);
+        if (created?._model_used) setLastModelUsed(created._model_used);
         return;
       }
 
       // 1b. Active project is a newly created empty workspace -> run discovery inside it (preserving its exact name!)
       if (!activeProject.original_prompt) {
         setBusyLabel('Understanding your project...');
-        await discoverInProject(activeProject.id, text);
+        const discovered = await discoverInProject(activeProject.id, text);
+        if (discovered?._model_used) setLastModelUsed(discovered._model_used);
         await loadProjectIntelligence(activeProject.id);
         return;
       }
@@ -301,7 +316,8 @@ export default function AgentPanel({ onSwitchProject }) {
       // 2. Open clarification question -> answer it in chat
       if (activeQuestion) {
         setBusyLabel('Processing your answer...');
-        await answerQuestion(activeProject.id, activeQuestion.id, text);
+        const updatedProject = await answerQuestion(activeProject.id, activeQuestion.id, text);
+        if (updatedProject?._model_used) setLastModelUsed(updatedProject._model_used);
         await loadProjectIntelligence(activeProject.id);
         return;
       }
@@ -330,6 +346,7 @@ export default function AgentPanel({ onSwitchProject }) {
             content: m.content,
           })),
         });
+        if (result?.model_used) setLastModelUsed(result.model_used);
         const resolvedBuildId = result.project_id || result.build_id || targetBuild;
         try {
           const rt = await restartBuildProcessRemote(resolvedBuildId);
@@ -346,11 +363,13 @@ export default function AgentPanel({ onSwitchProject }) {
 
       // 4. Otherwise refine requirements conversationally
       setBusyLabel('Refining requirements...');
-      await runProjectAgent(activeProject.id, text);
+      const agentResult = await runProjectAgent(activeProject.id, text);
+      if (agentResult?._model_used || agentResult?.model_used) {
+        setLastModelUsed(agentResult._model_used || agentResult.model_used);
+      }
       await loadProjectIntelligence(activeProject.id);
     } catch (err) {
-      const detail = err?.response?.data?.detail;
-      setError(typeof detail === 'string' ? detail : detail?.message || err.message);
+      setError(getRequestError(err));
     } finally {
       setBusy(false);
       setBusyLabel('');
