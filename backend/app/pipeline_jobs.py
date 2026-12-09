@@ -18,7 +18,7 @@ from CodeFolder.delivery import package_delivery_zip
 from CodeFolder.pipeline import PipelineReport, run_engineering_pipeline
 from CodeFolder.workspace import IsolatedWorkspace, new_build_id
 
-from .coding_agent import PROJECTS_ROOT
+from .coding_agent import AgentWorkspace, PROJECTS_ROOT
 from .database import db_session
 from .repository import now_iso, save_agent_build
 from .schemas import AgentBuildRecord, ProjectAgentMessage, ProjectRecord
@@ -132,6 +132,7 @@ def start_pipeline_job(
                 execute_in_sandbox=execute_in_sandbox,
                 on_progress=job.emit,
             )
+            AgentWorkspace(build_id, persist=True).sync_to_database(replace=True)
             timestamp = now_iso()
             with db_session() as db:
                 save_agent_build(
