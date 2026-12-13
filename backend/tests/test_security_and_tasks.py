@@ -111,6 +111,10 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
             status_completed.set()
 
         with TemporaryDirectory() as tmp:
+            (Path(tmp) / 'package.json').write_text(
+                json.dumps({'scripts': {'dev': 'vite'}, 'devDependencies': {'vite': '^6.0.0'}}),
+                encoding='utf-8',
+            )
             with (
                 patch(
                     'app.sandbox_runtime.runtime_isolation_status',
@@ -488,7 +492,9 @@ class SecurityApprovalAndTasksTests(unittest.TestCase):
                     f'mkdir -p {E2B_WORKSPACE_PATH}'
                 )
                 sandbox.commands.run.assert_any_call(
-                    'python3 -m http.server 8000 --bind 0.0.0.0',
+                    'rm -f /tmp/briefmind-preview.log /tmp/briefmind-preview.exit && '
+                    '(python3 -m http.server 8000 --bind 0.0.0.0) > /tmp/briefmind-preview.log 2>&1; '
+                    'echo $? > /tmp/briefmind-preview.exit',
                     cwd=E2B_WORKSPACE_PATH,
                     background=True,
                 )

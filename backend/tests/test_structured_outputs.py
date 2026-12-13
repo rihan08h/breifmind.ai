@@ -248,6 +248,24 @@ class StructuredResponseTests(unittest.TestCase):
             models = ModelRegistry().models
         self.assertEqual([m.id for m in models if m.model_name == 'backup'], ['gemini:backup'])
 
+    def test_discovery_reserves_fallback_with_a_larger_primary_window(self):
+        router, first, second = self._router()
+        budgets = []
+
+        def generate(*, model, timeout_seconds, **kwargs):
+            budgets.append(timeout_seconds)
+            if model == first.model_name:
+                raise ProviderError('timeout', status_code=504, retryable=True)
+            return LLMResponse(text='{"target_requirement_resolved":true}',
+                               provider=second.provider, model=model, latency_ms=1)
+
+        router.registry.build_provider = Mock(return_value=Mock(generate_structured=generate))
+        with patch('LLM.router.time.monotonic', side_effect=lambda: sum(budgets)):
+            router.generate_structured(prompt='test', response_model=ai_interface.InterviewAnalysisDraft,
+                                       task='discovery', max_retries=0)
+        self.assertAlmostEqual(budgets[0], 10.4)
+        self.assertAlmostEqual(sum(budgets), 16)
+
     def test_clarification_reaches_third_endpoint_after_two_timeouts(self):
         router, first, second = self._router()
         alias = replace(first, id='alias')

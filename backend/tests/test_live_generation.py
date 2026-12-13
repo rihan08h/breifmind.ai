@@ -59,6 +59,15 @@ class LiveGenerationTests(unittest.TestCase):
         self.assertEqual(failure.exception.status_code, 409)
         self.assertEqual(get_project(self.db, 'project').questions[0].selected_option, 'Card')
 
+    def test_single_post_persists_before_analysis(self):
+        with patch.object(main, 'process_interview_answer', side_effect=AIServiceError('timeout', status_code=504)):
+            with self.assertRaises(HTTPException) as failure:
+                main.api_answer_question('project', self.payload, db=self.db, save_first=True)
+        self.assertEqual(failure.exception.status_code, 504)
+        question = get_project(self.db, 'project').questions[0]
+        self.assertEqual(question.selected_option, 'Invoice')
+        self.assertFalse(question.answered)
+
     def test_first_file_arrives_before_the_second_exists(self):
         async def run():
             workspace = AgentWorkspace('live', persist=True)
@@ -68,8 +77,8 @@ class LiveGenerationTests(unittest.TestCase):
             stream = response.body_iterator
             try:
                 self.assertEqual(json.loads(await anext(stream))['files'], [])
-                workspace.write_file('index.html', '<main>Shop</main>')
-                first = json.loads(await anext(stream))
+                await asyncio.to_thread(workspace.write_file, 'index.html', '<main>Shop</main>')
+                first = json.loads(await asyncio.wait_for(anext(stream), 0.75))
                 self.assertEqual(first['updates'], [{'path': 'index.html', 'content': '<main>Shop</main>'}])
                 workspace.write_file('app.js', 'start()')
                 second = json.loads(await anext(stream))
