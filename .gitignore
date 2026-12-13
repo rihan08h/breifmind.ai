@@ -15,3 +15,25 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+
+# Ignore temporary README files
+[Rr][Ee][Aa][Dd][Mm][Ee]
+[Rr][Ee][Aa][Dd][Mm][Ee].*
+
+# Temporary project documentation
+/ARCHITECTURE.md
+/FAST-MODE.md
+/FINAL_BUILD_REPORT.md
+/HARDCODED_AUDIT.md
+/IMPLEMENTATION_STATUS.md
+/README.md
+/SECURITY.md
+/TEST_REPORT.md
+/UPDATE.md
+/UPDATED-FILES.txt
+
+# Vite generated cache
+.vite/
+
+
+.vite/
