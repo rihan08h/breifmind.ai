@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -111,6 +112,37 @@ def push_file_to_active_e2b_sandboxes(build_id: str, relative_path: str, content
     threading.Thread(target=_upload_one, name=f'e2b-push-{build_id[:8]}', daemon=True).start()
 
 
+def sync_workspace_to_active_e2b_terminals(build_id: str, workspace_root: Path) -> None:
+    """Best-effort full workspace sync into any already-open E2B terminals for build_id."""
+    with _ACTIVE_E2B_TERMINALS_LOCK:
+        targets = list((_ACTIVE_E2B_TERMINALS.get(build_id) or {}).values())
+    if not targets:
+        return
+
+    def _sync_all() -> None:
+        for sandbox, synced_paths in targets:
+            try:
+                _upload_workspace_to_e2b(sandbox, workspace_root, uploaded_paths=synced_paths)
+            except Exception:
+                logger.debug('Bulk E2B terminal sync skipped for %s.', build_id, exc_info=True)
+
+    threading.Thread(target=_sync_all, name=f'e2b-sync-{build_id[:8]}', daemon=True).start()
+
+
+def _parse_resize_control(chunk: str) -> Optional[tuple[int, int]]:
+    if not chunk or not chunk.startswith('{"__briefmind_resize__":'):
+        return None
+    try:
+        payload = json.loads(chunk)
+        if isinstance(payload, dict) and payload.get('__briefmind_resize__') is True:
+            cols = max(20, min(400, int(payload.get('cols', 120))))
+            rows = max(5, min(200, int(payload.get('rows', 28))))
+            return rows, cols
+    except Exception:
+        return None
+    return None
+
+
 class _NoPreviewRedirect(HTTPRedirectHandler):
     def redirect_request(self, _request, _response, _code, _message, _headers, _new_url):
         return None
@@ -120,19 +152,35 @@ def _allow_unsafe_local_dev_runtime() -> bool:
     return os.getenv('ALLOW_UNSAFE_LOCAL_DEV_RUNTIME', 'false').strip().lower() in ('1', 'true', 'yes')
 
 
-def _docker_daemon_ready() -> bool:
-    if not shutil.which('docker'):
-        return False
-    try:
-        res = subprocess.run(
-            ['docker', 'info', '--format', '{{.ServerVersion}}'],
-            capture_output=True,
-            text=True,
-            timeout=4,
-        )
-        return res.returncode == 0
-    except Exception:
-        return False
+_DOCKER_READY_TTL_SECONDS = 30.0
+_DOCKER_READY_LOCK = threading.Lock()
+_DOCKER_READY_CACHE: tuple[float, bool] | None = None
+
+
+def _docker_daemon_ready(force_refresh: bool = False) -> bool:
+    global _DOCKER_READY_CACHE
+    now = time.monotonic()
+    cached = _DOCKER_READY_CACHE
+    if not force_refresh and cached is not None and (now - cached[0]) < _DOCKER_READY_TTL_SECONDS:
+        return cached[1]
+    with _DOCKER_READY_LOCK:
+        cached = _DOCKER_READY_CACHE
+        if not force_refresh and cached is not None and (time.monotonic() - cached[0]) < _DOCKER_READY_TTL_SECONDS:
+            return cached[1]
+        ready = False
+        if shutil.which('docker'):
+            try:
+                res = subprocess.run(
+                    ['docker', 'info', '--format', '{{.ServerVersion}}'],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                )
+                ready = res.returncode == 0
+            except Exception:
+                ready = False
+        _DOCKER_READY_CACHE = (time.monotonic(), ready)
+        return ready
 
 
 def _e2b_configured() -> bool:
@@ -322,13 +370,13 @@ async def _run_e2b_terminal(
                 uploaded_paths: set[str] = set()
                 _upload_workspace_to_e2b(sandbox, workspace.root, uploaded_paths=uploaded_paths)
                 terminal = sandbox.pty.create(
-                    PtySize(rows=24, cols=80),
+                    PtySize(rows=28, cols=120),
                     cwd=E2B_WORKSPACE_PATH,
                     envs={'TERM': 'xterm-256color'},
                     timeout=0,
                 )
                 _register_e2b_terminal(build_id, sandbox, uploaded_paths)
-                return sandbox, terminal
+                return sandbox, terminal, len(uploaded_paths)
             except Exception:
                 try:
                     sandbox.kill()
@@ -336,7 +384,7 @@ async def _run_e2b_terminal(
                     logger.exception('Unable to stop E2B sandbox after terminal startup failed.')
                 raise
 
-        sandbox, terminal = await asyncio.to_thread(create_session)
+        sandbox, terminal, uploaded_count = await asyncio.to_thread(create_session)
     except Exception as exc:
         logger.exception('Unable to start E2B sandbox for build %s.', build_id)
         await websocket.send_text(f'\x1b[31mUnable to start E2B sandbox: {exc}\x1b[0m\r\n')
@@ -359,9 +407,32 @@ async def _run_e2b_terminal(
     terminal_task = asyncio.create_task(asyncio.to_thread(stream_terminal))
     receive_task = asyncio.create_task(websocket.receive_text())
     output_task = asyncio.create_task(output_queue.get())
+    top_entries = sorted(
+        entry.name
+        for entry in workspace.root.iterdir()
+        if entry.name not in {'.git', '.venv', 'venv', 'node_modules', '__pycache__'}
+    ) if workspace.root.exists() else []
+    scripts_hint = ''
+    pkg_path = workspace.root / 'package.json'
+    if pkg_path.is_file():
+        try:
+            scripts = list((json.loads(pkg_path.read_text(encoding='utf-8')).get('scripts') or {}).keys())
+            if scripts:
+                scripts_hint = f'\x1b[90mpackage.json scripts: {", ".join(scripts)}\x1b[0m\r\n'
+        except Exception:
+            pass
+    files_line = (
+        f'\x1b[90mTop-level workspace entries: {", ".join(top_entries[:12])}'
+        f'{" ..." if len(top_entries) > 12 else ""}\x1b[0m\r\n'
+        if top_entries
+        else ''
+    )
     await websocket.send_text(
         f'\x1b[36mBriefMind E2B Isolated Terminal — {build_id}\x1b[0m\r\n'
-        f'\x1b[90mWorkspace uploaded to {E2B_WORKSPACE_PATH} in an isolated cloud sandbox.\x1b[0m\r\n'
+        f'\x1b[90mAlready inside project root ({E2B_WORKSPACE_PATH}) — {uploaded_count} file(s) synced. '
+        f'Run commands like ls, npm install, or npm run build directly (no need to cd into the project name).\x1b[0m\r\n'
+        + files_line
+        + scripts_hint
     )
 
     try:
@@ -378,11 +449,23 @@ async def _run_e2b_terminal(
                 output_task = asyncio.create_task(output_queue.get())
             if receive_task in done:
                 chunk = receive_task.result()
-                await asyncio.to_thread(
-                    sandbox.pty.send_stdin,
-                    terminal.pid,
-                    chunk.encode('utf-8'),
-                )
+                resize = _parse_resize_control(chunk)
+                if resize is not None:
+                    rows, cols = resize
+                    try:
+                        await asyncio.to_thread(
+                            sandbox.pty.resize,
+                            terminal.pid,
+                            PtySize(rows=rows, cols=cols),
+                        )
+                    except Exception:
+                        pass
+                else:
+                    await asyncio.to_thread(
+                        sandbox.pty.send_stdin,
+                        terminal.pid,
+                        chunk.encode('utf-8'),
+                    )
                 receive_task = asyncio.create_task(websocket.receive_text())
             if terminal_task.done() and output_queue.empty():
                 break
@@ -425,6 +508,114 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _is_recursive_npm_install_script(script: Any) -> bool:
+    if not isinstance(script, str):
+        return False
+    normalized = ' '.join(script.strip().lower().split())
+    return bool(re.search(r'\bnpm\s+(?:i|install|ci)\b', normalized))
+
+
+def _sanitize_workspace_package_json(root: Path) -> None:
+    """Remove self-recursive npm install lifecycle hooks before running npm install."""
+    pkg_json = root / 'package.json'
+    if not pkg_json.is_file():
+        return
+    try:
+        pkg = json.loads(pkg_json.read_text(encoding='utf-8'))
+    except Exception:
+        return
+    if not isinstance(pkg, dict) or not isinstance(pkg.get('scripts'), dict):
+        return
+    scripts = pkg['scripts']
+    changed = False
+    for hook in ('install', 'preinstall', 'postinstall'):
+        if hook in scripts and _is_recursive_npm_install_script(scripts.get(hook)):
+            del scripts[hook]
+            changed = True
+    if changed:
+        pkg_json.write_text(json.dumps(pkg, indent=2), encoding='utf-8')
+
+
+def _ensure_vite_allowed_hosts(root: Path) -> bool:
+    """Ensure Vite >=5.4.12 / 6.x allows E2B and proxied preview hostnames (prevents HTTP 403)."""
+    pkg_json = root / 'package.json'
+    pkg: dict[str, Any] = {}
+    if pkg_json.is_file():
+        try:
+            parsed = json.loads(pkg_json.read_text(encoding='utf-8'))
+            if isinstance(parsed, dict):
+                pkg = parsed
+        except Exception:
+            pkg = {}
+    if not _is_vite_project(root, pkg):
+        return False
+
+    config_candidates = (
+        'vite.config.js',
+        'vite.config.mjs',
+        'vite.config.cjs',
+        'vite.config.ts',
+        'vite.config.mts',
+    )
+    existing_cfg = next((root / name for name in config_candidates if (root / name).is_file()), None)
+    if existing_cfg is None:
+        is_esm = str(pkg.get('type') or '').strip().lower() == 'module'
+        cfg_name = 'vite.config.js' if is_esm else 'vite.config.mjs'
+        (root / cfg_name).write_text(
+            "export default {\n"
+            "  server: { host: '0.0.0.0', allowedHosts: true },\n"
+            "  preview: { host: '0.0.0.0', allowedHosts: true },\n"
+            "};\n",
+            encoding='utf-8',
+        )
+        return True
+
+    try:
+        text = existing_cfg.read_text(encoding='utf-8')
+    except Exception:
+        return False
+    if 'allowedHosts' in text:
+        return False
+
+    updated = text
+    server_match = re.search(r'\bserver\s*:\s*\{', updated)
+    if server_match:
+        idx = server_match.end()
+        updated = updated[:idx] + '\n    allowedHosts: true,' + updated[idx:]
+    else:
+        for pattern in (r'defineConfig\s*\(\s*\{', r'export\s+default\s*\{', r'module\.exports\s*=\s*\{'):
+            m = re.search(pattern, updated)
+            if m:
+                idx = m.end()
+                updated = (
+                    updated[:idx]
+                    + "\n  server: { host: '0.0.0.0', allowedHosts: true },"
+                    + updated[idx:]
+                )
+                break
+
+    if updated != text:
+        existing_cfg.write_text(updated, encoding='utf-8')
+        return True
+    return False
+
+
+def _is_vite_project(root: Path, pkg: dict[str, Any]) -> bool:
+    scripts = pkg.get('scripts') or {}
+    dependencies = pkg.get('dependencies') or {}
+    dev_dependencies = pkg.get('devDependencies') or {}
+    if 'vite' in dependencies or 'vite' in dev_dependencies:
+        return True
+    for key in ('dev', 'preview', 'build'):
+        val = scripts.get(key)
+        if isinstance(val, str) and 'vite' in val.lower():
+            return True
+    return any(
+        (root / name).is_file()
+        for name in ('vite.config.js', 'vite.config.ts', 'vite.config.mjs', 'vite.config.cjs')
+    )
+
+
 def _detect_preview_command(root: Path, port: int) -> tuple[list[str], str]:
     """Choose the right dev/preview command for a generated project workspace."""
     pkg_json = root / 'package.json'
@@ -444,11 +635,21 @@ def _detect_preview_command(root: Path, port: int) -> tuple[list[str], str]:
                     'static-http',
                 )
             npm_bin = shutil.which('npm.cmd') or shutil.which('npm') or 'npm'
+            if _is_vite_project(root, pkg):
+                if 'dev' in scripts:
+                    return (
+                        [npm_bin, 'run', 'dev', '--', '--host', '127.0.0.1', '--port', str(port), '--strictPort'],
+                        'vite-hmr',
+                    )
+                if 'preview' in scripts:
+                    return (
+                        [npm_bin, 'run', 'preview', '--', '--host', '127.0.0.1', '--port', str(port)],
+                        'vite-preview',
+                    )
+            if 'start' in scripts:
+                return ([npm_bin, 'run', 'start'], 'node-server')
             if 'dev' in scripts:
-                return (
-                    [npm_bin, 'run', 'dev', '--', '--host', '127.0.0.1', '--port', str(port), '--strictPort'],
-                    'vite-hmr',
-                )
+                return ([npm_bin, 'run', 'dev'], 'node-server')
             if 'preview' in scripts:
                 return (
                     [npm_bin, 'run', 'preview', '--', '--host', '127.0.0.1', '--port', str(port)],
@@ -456,6 +657,10 @@ def _detect_preview_command(root: Path, port: int) -> tuple[list[str], str]:
                 )
         except Exception:
             pass
+
+    if (root / 'server.js').is_file() and not (root / 'index.html').is_file():
+        node_bin = shutil.which('node.exe') or shutil.which('node') or 'node'
+        return ([node_bin, 'server.js'], 'node-server')
 
     return (
         [sys.executable, '-m', 'http.server', str(port), '--bind', '127.0.0.1'],
@@ -505,6 +710,7 @@ class ManagedProcess:
     remote_sandbox: Any = None
     remote_host: Optional[str] = None
     remote_token: Optional[str] = None
+    preview_base_path: str = ''
     workspace_synced: bool = False
     preview_healthy: bool = False
     preview_health_status: Optional[int] = None
@@ -597,9 +803,10 @@ class SandboxProcessSupervisor:
             managed = self._procs.get(build_id)
             if not managed or not managed.running:
                 return None
+            base = (managed.preview_base_path or '').rstrip('/')
             if managed.remote_host:
-                return f'https://{managed.remote_host}'
-            return f'http://127.0.0.1:{managed.port}'
+                return f'https://{managed.remote_host}{base}'
+            return f'http://127.0.0.1:{managed.port}{base}'
 
     def get_preview_headers(self, build_id: str) -> dict[str, str]:
         with self._lock:
@@ -633,11 +840,18 @@ class SandboxProcessSupervisor:
             if iso.get('e2b_configured'):
                 self._start_e2b_preview(build_id, workspace)
             else:
+                _sanitize_workspace_package_json(workspace.root)
+                _ensure_vite_allowed_hosts(workspace.root)
                 port = _find_free_port()
                 cmd, mode = _detect_preview_command(workspace.root, port)
-                env = build_safe_subprocess_env({'PORT': str(port), 'BROWSER': 'none'})
+                preview_base_path = (
+                    f'/api/agent/builds/{build_id}/preview' if mode == 'vite-hmr' else ''
+                )
+                if preview_base_path:
+                    cmd = [*cmd, '--base', f'{preview_base_path}/']
+                env = build_safe_subprocess_env({'PORT': str(port), 'HOST': '127.0.0.1', 'BROWSER': 'none'})
 
-                if mode.startswith('vite') and not (workspace.root / 'node_modules').exists():
+                if (mode.startswith('vite') or mode == 'node-server') and (workspace.root / 'package.json').is_file() and not (workspace.root / 'node_modules').exists():
                     npm_bin = shutil.which('npm.cmd') or shutil.which('npm') or 'npm'
                     subprocess.run(
                         [npm_bin, 'install', '--no-audit', '--no-fund'],
@@ -663,6 +877,7 @@ class SandboxProcessSupervisor:
                     mode=mode,
                     command=cmd,
                     process=proc,
+                    preview_base_path=preview_base_path,
                     workspace_synced=True,
                 )
                 with self._lock:
@@ -681,6 +896,31 @@ class SandboxProcessSupervisor:
                 raise RuntimeError(f'Preview health verification failed: {detail}')
             return managed.status_dict()
 
+    def _read_e2b_preview_logs(self, managed: ManagedProcess) -> tuple[Optional[int], list[str]]:
+        sandbox = managed.remote_sandbox
+        if sandbox is None:
+            return None, []
+        exit_code: Optional[int] = None
+        log_lines: list[str] = []
+        try:
+            exit_raw = sandbox.files.read('/tmp/briefmind-preview.exit')
+            if isinstance(exit_raw, bytes):
+                exit_raw = exit_raw.decode('utf-8', errors='replace')
+            exit_str = (exit_raw or '').strip()
+            if exit_str:
+                exit_code = int(exit_str.splitlines()[-1].strip())
+        except Exception:
+            exit_code = None
+        try:
+            log_raw = sandbox.files.read('/tmp/briefmind-preview.log')
+            if isinstance(log_raw, bytes):
+                log_raw = log_raw.decode('utf-8', errors='replace')
+            if log_raw:
+                log_lines = [line.rstrip('\r') for line in log_raw.splitlines() if line.strip()][-40:]
+        except Exception:
+            log_lines = []
+        return exit_code, log_lines
+
     def _wait_for_preview_health(
         self,
         managed: ManagedProcess,
@@ -689,11 +929,14 @@ class SandboxProcessSupervisor:
     ) -> bool:
         deadline = time.monotonic() + timeout_seconds
         last_error = 'preview did not respond before the health-check deadline'
+        poll_count = 0
         while managed.running and time.monotonic() < deadline:
+            poll_count += 1
+            base = (managed.preview_base_path or '').rstrip('/')
             if managed.remote_host:
-                url = f'https://{managed.remote_host}/'
+                url = f'https://{managed.remote_host}{base}/'
             else:
-                url = f'http://127.0.0.1:{managed.port}/'
+                url = f'http://127.0.0.1:{managed.port}{base}/'
             headers = (
                 {'e2b-traffic-access-token': managed.remote_token}
                 if managed.remote_host and managed.remote_token
@@ -703,7 +946,7 @@ class SandboxProcessSupervisor:
                 request = Request(url, headers=headers)
                 with build_opener(_NoPreviewRedirect).open(request, timeout=3.0) as response:
                     status = int(response.status)
-                if 200 <= status < 300:
+                if 200 <= status < 400:
                     managed.workspace_synced = True
                     managed.preview_healthy = True
                     managed.preview_health_status = status
@@ -712,13 +955,54 @@ class SandboxProcessSupervisor:
                     return True
                 last_error = f'preview returned HTTP {status}'
             except HTTPError as exc:
-                last_error = f'preview returned HTTP {exc.code}'
+                if 300 <= exc.code < 400:
+                    exc.close()
+                    managed.workspace_synced = True
+                    managed.preview_healthy = True
+                    managed.preview_health_status = int(exc.code)
+                    managed.preview_health_checked_at = now_iso()
+                    managed.preview_health_error = None
+                    return True
+                body_hint = ''
+                try:
+                    raw_body = exc.read(180)
+                    if raw_body:
+                        cleaned = ' '.join(raw_body.decode('utf-8', errors='replace').split())
+                        if cleaned:
+                            body_hint = f': {cleaned[:160]}'
+                except Exception:
+                    body_hint = ''
+                last_error = f'preview returned HTTP {exc.code}{body_hint}'
                 exc.close()
             except (URLError, TimeoutError, OSError) as exc:
                 last_error = str(exc).splitlines()[0][:200] or exc.__class__.__name__
+
+            # Check if the remote E2B server process exited with an error so we fail fast with real logs
+            if managed.remote_sandbox is not None and poll_count % 4 == 0:
+                exit_code, log_lines = self._read_e2b_preview_logs(managed)
+                if log_lines:
+                    managed.logs.clear()
+                    managed.logs.extend(log_lines)
+                if exit_code is not None:
+                    tail = ' | '.join(log_lines[-6:]) if log_lines else f'exit code {exit_code}'
+                    last_error = f'preview process exited ({exit_code}): {tail[:400]}'
+                    break
+
             managed.preview_healthy = False
             managed.preview_health_error = last_error
-            time.sleep(0.5)
+            time.sleep(min(0.5, 0.05 * poll_count) if not managed.remote_host else min(0.5, 0.1 * poll_count))
+
+        if managed.remote_sandbox is not None:
+            _, log_lines = self._read_e2b_preview_logs(managed)
+            if log_lines:
+                managed.logs.clear()
+                managed.logs.extend(log_lines)
+                if 'preview process exited' not in last_error:
+                    tail = ' | '.join(log_lines[-5:])
+                    last_error = f'{last_error} ({tail[:320]})'
+        elif managed.logs:
+            tail = ' | '.join(list(managed.logs)[-5:])
+            last_error = f'{last_error} ({tail[:320]})'
 
         managed.preview_health_checked_at = now_iso()
         managed.preview_health_error = last_error
@@ -734,6 +1018,8 @@ class SandboxProcessSupervisor:
 
         sandbox = None
         try:
+            _sanitize_workspace_package_json(workspace.root)
+            _ensure_vite_allowed_hosts(workspace.root)
             sandbox = Sandbox.create(
                 timeout=3600,
                 metadata=_sandbox_metadata(build_id, 'preview'),
@@ -746,26 +1032,58 @@ class SandboxProcessSupervisor:
             if uploaded_file_count == 0:
                 raise RuntimeError('The workspace upload did not contain any files.')
             _, mode = _detect_preview_command(workspace.root, 5173)
-            port = 5173 if mode.startswith('vite') else 8000
+            preview_base_path = ''
             if mode.startswith('vite'):
+                port = 5173
                 script = 'dev' if mode == 'vite-hmr' else 'preview'
-                command = (
+                base_flag = ''
+                if mode == 'vite-hmr':
+                    preview_base_path = f'/api/agent/builds/{build_id}/preview'
+                    base_flag = f' --strictPort --base={preview_base_path}/'
+                inner_command = (
                     'npm install --no-audit --no-fund && '
-                    f'npm run {script} -- --host 0.0.0.0 --port {port}'
+                    f'PORT={port} HOST=0.0.0.0 npm run {script} -- --host 0.0.0.0 --port {port}{base_flag}'
                 )
+            elif mode == 'node-server':
+                port = 3000
+                pkg_path = workspace.root / 'package.json'
+                pkg_data: dict[str, Any] = {}
+                if pkg_path.is_file():
+                    try:
+                        pkg_data = json.loads(pkg_path.read_text(encoding='utf-8'))
+                    except Exception:
+                        pkg_data = {}
+                scripts = pkg_data.get('scripts') if isinstance(pkg_data.get('scripts'), dict) else {}
+                has_deps = bool(pkg_data.get('dependencies') or pkg_data.get('devDependencies'))
+                install_prefix = 'npm install --no-audit --no-fund && ' if has_deps else ''
+                if 'start' in scripts:
+                    run_cmd = f'PORT={port} HOST=0.0.0.0 npm run start'
+                elif 'dev' in scripts:
+                    run_cmd = f'PORT={port} HOST=0.0.0.0 npm run dev'
+                else:
+                    run_cmd = f'PORT={port} HOST=0.0.0.0 node server.js'
+                inner_command = f'{install_prefix}{run_cmd}'
             else:
-                command = f'python3 -m http.server {port} --bind 0.0.0.0'
+                port = 8000
+                inner_command = f'python3 -m http.server {port} --bind 0.0.0.0'
+
+            command = (
+                f'rm -f /tmp/briefmind-preview.log /tmp/briefmind-preview.exit && '
+                f'({inner_command}) > /tmp/briefmind-preview.log 2>&1; '
+                f'echo $? > /tmp/briefmind-preview.exit'
+            )
             sandbox.commands.run(command, cwd=E2B_WORKSPACE_PATH, background=True)
             remote_host = sandbox.get_host(port)
             managed = ManagedProcess(
                 build_id=build_id,
                 port=port,
                 mode=f'e2b_{mode}',
-                command=[command],
+                command=[inner_command],
                 process=None,
                 remote_sandbox=sandbox,
                 remote_host=remote_host,
                 remote_token=sandbox.traffic_access_token,
+                preview_base_path=preview_base_path,
                 workspace_synced=True,
             )
             with self._lock:
@@ -1056,6 +1374,8 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
         try:
             while True:
                 chunk = await websocket.receive_text()
+                if _parse_resize_control(chunk) is not None:
+                    continue
                 # If a command is currently running, allow Ctrl+C to interrupt it immediately
                 if active_task and not active_task.done():
                     if '\x03' in chunk:
@@ -1169,6 +1489,8 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
         try:
             while proc.poll() is None:
                 msg = await websocket.receive_text()
+                if _parse_resize_control(msg) is not None:
+                    continue
                 os.write(master_fd, msg.encode('utf-8'))
         except Exception:
             pass
@@ -1201,6 +1523,8 @@ async def run_terminal_websocket(websocket, build_id: str) -> None:
     try:
         while True:
             chunk = await websocket.receive_text()
+            if _parse_resize_control(chunk) is not None:
+                continue
             for ch in chunk:
                 if ch in ('\r', '\n'):
                     cmd = buf.strip()
