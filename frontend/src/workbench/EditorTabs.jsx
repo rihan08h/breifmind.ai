@@ -42,7 +42,7 @@ export default function EditorTabs() {
   const activeDirty = activeTab ? isTabDirty(activeTab) : false;
 
   return (
-    <div className="flex h-[35px] shrink-0 items-center justify-between border-b border-[var(--bm-border)] bg-[var(--bm-bg)] select-none">
+    <div className="flex h-[40px] shrink-0 select-none items-center justify-between border-b border-[var(--bm-border)] bg-[var(--bm-bg)]">
       <div className="flex min-w-0 flex-1 items-center overflow-x-auto">
         {wb.openTabs.map((tab) => {
           const active = tab.id === wb.activeTabId;
@@ -52,18 +52,22 @@ export default function EditorTabs() {
             <div
               key={tab.id}
               onClick={() => wb.activateEditorTab(tab.id)}
-              className={`group flex h-[35px] max-w-[200px] shrink-0 cursor-pointer items-center gap-1.5 border-r border-[var(--bm-border)] px-3 text-[12px] ${
+              className={`group flex h-[40px] max-w-[230px] shrink-0 cursor-pointer items-center gap-2 border-r border-[var(--bm-border)] px-3.5 text-[13.5px] transition-colors ${
                 active
-                  ? 'border-t border-t-[var(--bm-accent)] bg-[var(--bm-editor)] text-[var(--bm-text-bright)]'
-                  : 'border-t border-t-transparent bg-[var(--bm-bg)] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]'
+                  ? 'border-t-2 border-t-[var(--bm-accent)] bg-[var(--bm-editor)] font-medium text-[var(--bm-text-bright)]'
+                  : 'border-t-2 border-t-transparent bg-[var(--bm-bg)] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]'
               }`}
             >
-              <Icon className="h-3.5 w-3.5 shrink-0 text-[var(--bm-text-muted)]" />
+              <Icon
+                className={`h-4 w-4 shrink-0 ${
+                  active ? 'text-[var(--bm-accent)]' : 'text-[var(--bm-text-muted)]'
+                }`}
+              />
               <span className="truncate">{tab.title}</span>
               {dirty && (
                 <span
                   title="Unsaved changes"
-                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--bm-accent)]"
+                  className="h-2 w-2 shrink-0 rounded-full bg-[var(--bm-accent)]"
                 />
               )}
               <button
@@ -72,9 +76,9 @@ export default function EditorTabs() {
                   e.stopPropagation();
                   wb.closeEditorTab(tab.id);
                 }}
-                className="ml-1 rounded p-0.5 text-[var(--bm-text-muted)] opacity-60 hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)] hover:opacity-100"
+                className="ml-1 rounded-md p-0.5 text-[var(--bm-text-muted)] opacity-65 hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)] hover:opacity-100"
               >
-                <X className="h-3 w-3" />
+                <X className="h-3.5 w-3.5" />
               </button>
             </div>
           );
@@ -82,15 +86,15 @@ export default function EditorTabs() {
       </div>
 
       {/* Right Editor Actions */}
-      <div className="flex shrink-0 items-center gap-1 px-2">
+      <div className="flex shrink-0 items-center gap-1.5 px-2.5">
         {activeTab?.type === 'file' && activeDirty && (
           <button
             type="button"
             onClick={() => wb.saveFile(activeTab.buildId, activeTab.filePath)}
             title="Save File (Ctrl+S)"
-            className="inline-flex items-center gap-1 rounded bg-[var(--bm-accent)] px-2 py-1 text-[11px] font-medium text-white hover:opacity-90"
+            className="inline-flex items-center gap-1.5 rounded-[6px] bg-[var(--bm-accent)] px-2.5 py-1 text-[12.5px] font-medium text-white hover:bg-[var(--bm-accent-hover)]"
           >
-            <Save className="h-3 w-3" />
+            <Save className="h-3.5 w-3.5" />
             Save
           </button>
         )}
@@ -98,13 +102,13 @@ export default function EditorTabs() {
           type="button"
           onClick={() => wb.toggleSplitPreview()}
           title="Toggle Split Browser Preview"
-          className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] ${
+          className={`inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12.5px] font-medium transition-colors ${
             wb.splitPreviewOpen
               ? 'bg-[var(--bm-accent-subtle)] text-[var(--bm-accent)]'
-              : 'text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]'
+              : 'text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]'
           }`}
         >
-          <Columns2 className="h-3.5 w-3.5" />
+          <Columns2 className="h-4 w-4" />
           <span className="hidden sm:inline">Split Preview</span>
         </button>
       </div>

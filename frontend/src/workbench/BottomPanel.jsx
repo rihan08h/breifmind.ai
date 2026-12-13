@@ -116,11 +116,11 @@ export default function BottomPanel() {
   return (
     <section
       style={{ height: maximized ? '55%' : `${wb.terminalHeight}px` }}
-      className="flex shrink-0 flex-col border-t border-[var(--bm-border)] bg-[var(--bm-terminal)] text-[12px]"
+      className="flex shrink-0 flex-col border-t border-[var(--bm-border)] bg-[var(--bm-terminal)] text-[13.5px]"
     >
       {/* Panel Header */}
-      <div className="flex h-[34px] shrink-0 items-center justify-between border-b border-[var(--bm-border)] bg-[var(--bm-panel)] px-3">
-        <div className="flex h-full items-center gap-4">
+      <div className="flex h-[38px] shrink-0 items-center justify-between border-b border-[var(--bm-border)] bg-[var(--bm-panel)] px-3.5">
+        <div className="flex h-full items-center gap-5">
           {TABS.filter((t) => t.id !== 'mcp' || wb.developerMode).map(({ id, label }) => {
             const active = wb.activeBottomTab === id;
             return (
@@ -128,15 +128,15 @@ export default function BottomPanel() {
                 key={id}
                 type="button"
                 onClick={() => wb.setActiveBottomTab(id)}
-                className={`flex h-full items-center gap-1.5 border-b text-[11px] font-medium tracking-wide ${
+                className={`flex h-full items-center gap-2 border-b-2 text-[12px] font-semibold tracking-[0.07em] transition-colors ${
                   active
-                    ? 'border-[var(--bm-text-bright)] text-[var(--bm-text-bright)]'
+                    ? 'border-[var(--bm-accent)] text-[var(--bm-text-bright)]'
                     : 'border-transparent text-[var(--bm-text-muted)] hover:text-[var(--bm-text-bright)]'
                 }`}
               >
                 {label}
                 {id === 'problems' && problemCount > 0 && (
-                  <span className="rounded-full bg-[var(--bm-hover)] px-1.5 font-mono text-[10px] text-amber-400">
+                  <span className="rounded-full bg-[var(--bm-hover)] px-1.5 py-0.5 font-mono text-[11px] leading-none text-amber-400">
                     {problemCount}
                   </span>
                 )}
@@ -145,24 +145,24 @@ export default function BottomPanel() {
           })}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
           {wb.activeBottomTab === 'terminal' && wb.activeBuildId && (
             <button
               type="button"
               onClick={handleAddTerminal}
               title="New Terminal"
-              className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
+              className="flex items-center gap-1.5 rounded-[6px] px-2 py-1 text-[12.5px] font-medium text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-4 w-4" />
               <span className="hidden sm:inline">New Terminal</span>
             </button>
           )}
           {wb.activeBottomTab === 'output' && wb.activeBuildId && (
             <a
               href={getAgentProjectZipUrl(wb.activeBuildId)}
-              className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+              className="flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12.5px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
             >
-              <Download className="h-3 w-3" />
+              <Download className="h-3.5 w-3.5" />
               ZIP
             </a>
           )}
@@ -171,9 +171,9 @@ export default function BottomPanel() {
               type="button"
               disabled={probingMcp}
               onClick={handleProbeMcp}
-              className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+              className="flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12.5px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
             >
-              <RefreshCw className={`h-3 w-3 ${probingMcp ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${probingMcp ? 'animate-spin' : ''}`} />
               Probe MCP
             </button>
           )}
@@ -181,21 +181,21 @@ export default function BottomPanel() {
             type="button"
             onClick={() => setMaximized((v) => !v)}
             title={maximized ? 'Restore height' : 'Maximize panel'}
-            className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+            className="rounded-[6px] p-1.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
           >
             {maximized ? (
-              <Minimize2 className="h-3.5 w-3.5" />
+              <Minimize2 className="h-4 w-4" />
             ) : (
-              <Maximize2 className="h-3.5 w-3.5" />
+              <Maximize2 className="h-4 w-4" />
             )}
           </button>
           <button
             type="button"
             onClick={() => wb.toggleTerminal()}
             title="Hide panel"
-            className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+            className="rounded-[6px] p-1.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
       </div>
@@ -228,27 +228,27 @@ export default function BottomPanel() {
               );
             })}
             {!wb.activeBuildId && (
-              <div className="flex flex-1 items-center justify-center p-4 text-[12px] text-[var(--bm-text-muted)]">
+              <div className="flex flex-1 items-center justify-center p-5 text-[13.5px] text-[var(--bm-text-muted)]">
                 Select or create a project to initialize a scoped workspace terminal.
               </div>
             )}
           </div>
           {wb.activeBuildId && currentTerminals.length > 0 && (
-            <aside className="flex w-32 shrink-0 flex-col border-l border-[var(--bm-border)] bg-[var(--bm-sidebar)] py-1 text-[11.5px]">
+            <aside className="flex w-40 shrink-0 flex-col border-l border-[var(--bm-border)] bg-[var(--bm-sidebar)] p-1.5 text-[13px]">
               {currentTerminals.map((term) => {
                 const active = term.id === visibleActiveTermId;
                 return (
                   <div
                     key={term.id}
                     onClick={() => setActiveTermId(term.id)}
-                    className={`group flex cursor-pointer items-center justify-between px-2 py-1 ${
+                    className={`group flex cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 transition-colors ${
                       active
-                        ? 'bg-[var(--bm-accent-subtle)] text-[var(--bm-text-bright)]'
+                        ? 'bg-[var(--bm-active-row)] font-medium text-[var(--bm-text-bright)]'
                         : 'text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]'
                     }`}
                   >
-                    <span className="flex items-center gap-1.5 truncate">
-                      <Terminal className="h-3 w-3 shrink-0" />
+                    <span className="flex items-center gap-2 truncate">
+                      <Terminal className="h-3.5 w-3.5 shrink-0" />
                       <span className="truncate">{term.name}</span>
                     </span>
                     <button
@@ -260,7 +260,7 @@ export default function BottomPanel() {
                       }}
                       className="hidden rounded p-0.5 text-[var(--bm-text-muted)] hover:text-rose-400 group-hover:inline-flex"
                     >
-                      <Trash2 className="h-3 w-3" />
+                      <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 );
@@ -272,7 +272,7 @@ export default function BottomPanel() {
 
       {/* Output & Pipeline Logs */}
       {wb.activeBottomTab === 'output' && (
-        <div className="min-h-0 flex-1 overflow-y-auto p-3 font-mono text-[11.5px] text-[var(--bm-text-secondary)] space-y-1">
+        <div className="min-h-0 flex-1 overflow-y-auto p-3.5 font-mono text-[13px] leading-relaxed text-[var(--bm-text-secondary)] space-y-1.5">
           {wb.pipelineEvents.length === 0 && !(wb.runtimeStatus?.logs?.length > 0) ? (
             <div className="text-[var(--bm-text-muted)]">
               No pipeline or runtime output recorded yet.
@@ -299,9 +299,9 @@ export default function BottomPanel() {
 
       {/* Problems */}
       {wb.activeBottomTab === 'problems' && (
-        <div className="min-h-0 flex-1 overflow-y-auto p-2.5 space-y-1.5">
+        <div className="min-h-0 flex-1 overflow-y-auto p-3 space-y-2">
           {problemCount === 0 ? (
-            <div className="px-1 text-[11.5px] text-[var(--bm-text-muted)]">
+            <div className="px-1 text-[13.5px] text-[var(--bm-text-muted)]">
               No readiness blockers or requirement graph cycles detected.
             </div>
           ) : (
@@ -309,18 +309,18 @@ export default function BottomPanel() {
               {blockers.map((reason, idx) => (
                 <div
                   key={`b-${idx}`}
-                  className="flex items-start gap-2 rounded border border-amber-500/20 bg-amber-500/5 px-2.5 py-1.5 text-[11.5px] text-amber-300"
+                  className="flex items-start gap-2.5 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-[13px] text-amber-300"
                 >
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>{reason}</span>
                 </div>
               ))}
               {cycles.map((cycle, idx) => (
                 <div
                   key={`c-${idx}`}
-                  className="flex items-start gap-2 rounded border border-rose-500/20 bg-rose-500/5 px-2.5 py-1.5 text-[11.5px] text-rose-300"
+                  className="flex items-start gap-2.5 rounded-lg border border-rose-500/25 bg-rose-500/8 px-3 py-2 text-[13px] text-rose-300"
                 >
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>Requirement dependency cycle: {cycle.join(' → ')}</span>
                 </div>
               ))}
@@ -331,23 +331,23 @@ export default function BottomPanel() {
 
       {/* MCP Activity */}
       {wb.activeBottomTab === 'mcp' && (
-        <div className="min-h-0 flex-1 overflow-y-auto p-2.5 space-y-2">
+        <div className="min-h-0 flex-1 overflow-y-auto p-3 space-y-2.5">
           {mcpServers.length === 0 ? (
-            <div className="text-[11.5px] text-[var(--bm-text-muted)]">
+            <div className="text-[13.5px] text-[var(--bm-text-muted)]">
               No MCP server probes recorded yet. Click Probe MCP to inspect live tool manifests.
             </div>
           ) : (
             mcpServers.map((srv) => (
               <div
                 key={srv.name}
-                className="rounded border border-[var(--bm-border)] bg-[var(--bm-panel)] px-3 py-2"
+                className="rounded-lg border border-[var(--bm-border)] bg-[var(--bm-panel)] px-3.5 py-2.5"
               >
                 <div className="flex items-center justify-between">
-                  <span className="font-mono text-[11.5px] font-semibold text-[var(--bm-text)]">
+                  <span className="font-mono text-[13px] font-semibold text-[var(--bm-text-bright)]">
                     {srv.name}
                   </span>
                   <span
-                    className={`font-mono text-[10px] uppercase ${
+                    className={`font-mono text-[11.5px] font-semibold uppercase ${
                       srv.status === 'connected' ? 'text-emerald-400' : 'text-amber-400'
                     }`}
                   >
@@ -355,11 +355,11 @@ export default function BottomPanel() {
                   </span>
                 </div>
                 {srv.tools?.length > 0 && (
-                  <div className="mt-1 flex flex-wrap gap-1">
+                  <div className="mt-2 flex flex-wrap gap-1.5">
                     {srv.tools.map((tool) => (
                       <span
                         key={tool}
-                        className="rounded bg-[var(--bm-editor)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--bm-text-secondary)]"
+                        className="rounded-md bg-[var(--bm-editor)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--bm-text-secondary)]"
                       >
                         {tool}
                       </span>

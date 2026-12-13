@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Bot,
   ChevronDown,
   LogIn,
   LogOut,
@@ -21,6 +20,29 @@ import {
 } from '../services/api';
 import { useAppStore } from '../store/useAppStore';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
+
+function AntigravityBrandIcon() {
+  return (
+    <svg viewBox="0 0 24 24" className="h-[20px] w-[20px] shrink-0" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="ag-brand-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#6B9BFF" />
+          <stop offset="52%" stopColor="#8E8BFF" />
+          <stop offset="100%" stopColor="#5CD8EC" />
+        </linearGradient>
+      </defs>
+      <path
+        d="M12 3.2L4.2 19.6C3.9 20.2 4.5 20.8 5.1 20.5L11.2 17.5C11.7 17.25 12.3 17.25 12.8 17.5L18.9 20.5C19.5 20.8 20.1 20.2 19.8 19.6L12 3.2Z"
+        stroke="url(#ag-brand-grad)"
+        strokeWidth="2.1"
+        strokeLinejoin="round"
+        fill="url(#ag-brand-grad)"
+        fillOpacity="0.16"
+      />
+      <circle cx="12" cy="11.5" r="2" fill="url(#ag-brand-grad)" />
+    </svg>
+  );
+}
 
 export default function TopMenuBar({ onSwitchProject }) {
   const projects = useAppStore((s) => s.projects);
@@ -98,32 +120,12 @@ export default function TopMenuBar({ onSwitchProject }) {
       },
     ],
     Edit: [
-      {
-        label: 'Undo',
-        shortcut: 'Ctrl+Z',
-        run: () => document.execCommand('undo'),
-      },
-      {
-        label: 'Redo',
-        shortcut: 'Ctrl+Y',
-        run: () => document.execCommand('redo'),
-      },
+      { label: 'Undo', shortcut: 'Ctrl+Z', run: () => document.execCommand('undo') },
+      { label: 'Redo', shortcut: 'Ctrl+Y', run: () => document.execCommand('redo') },
       { type: 'sep' },
-      {
-        label: 'Cut',
-        shortcut: 'Ctrl+X',
-        run: () => document.execCommand('cut'),
-      },
-      {
-        label: 'Copy',
-        shortcut: 'Ctrl+C',
-        run: () => document.execCommand('copy'),
-      },
-      {
-        label: 'Paste',
-        shortcut: 'Ctrl+V',
-        run: () => document.execCommand('paste'),
-      },
+      { label: 'Cut', shortcut: 'Ctrl+X', run: () => document.execCommand('cut') },
+      { label: 'Copy', shortcut: 'Ctrl+C', run: () => document.execCommand('copy') },
+      { label: 'Paste', shortcut: 'Ctrl+V', run: () => document.execCommand('paste') },
       { type: 'sep' },
       {
         label: 'Find in Workspace',
@@ -142,9 +144,9 @@ export default function TopMenuBar({ onSwitchProject }) {
         run: () => wb.setCommandPaletteOpen(true),
       },
       { type: 'sep' },
-      { label: 'Toggle Left Sidebar', run: () => wb.toggleExplorer() },
-      { label: 'Toggle Bottom Terminal', shortcut: 'Ctrl+`', run: () => wb.toggleTerminal() },
-      { label: 'Toggle Right Chat Panel', run: () => wb.toggleAgentPanel() },
+      { label: 'Toggle Primary Side Bar', run: () => wb.toggleExplorer() },
+      { label: 'Toggle Bottom Panel', shortcut: 'Ctrl+`', run: () => wb.toggleTerminal() },
+      { label: 'Toggle Agent Panel', run: () => wb.toggleAgentPanel() },
       { label: 'Toggle Split Preview', run: () => wb.toggleSplitPreview() },
     ],
     Run: [
@@ -185,20 +187,23 @@ export default function TopMenuBar({ onSwitchProject }) {
     ],
   };
 
+  const userInitial = (currentUser?.name || currentUser?.email || 'U')
+    .trim()
+    .charAt(0)
+    .toUpperCase();
+
   return (
     <header
       ref={menuBarRef}
-      className="relative z-30 flex h-[35px] shrink-0 select-none items-center justify-between border-b border-[var(--bm-border)] bg-[var(--bm-titlebar)] px-2 text-[12px] text-[var(--bm-text)]"
+      className="relative z-30 flex h-[42px] shrink-0 select-none items-center justify-between border-b border-[var(--bm-border)] bg-[var(--bm-titlebar)] px-2.5 text-[13.5px] text-[var(--bm-text)]"
     >
-      {/* Left: Brand Mark + Native IDE Menus */}
+      {/* Left: Antigravity-style Brand Icon + Native IDE Menus */}
       <div className="flex items-center gap-0.5">
         <div
-          className="mr-1.5 flex items-center gap-1.5 px-1.5 font-semibold tracking-tight text-[var(--bm-text-bright)]"
-          title="BriefMind AI Workbench"
+          className="mr-2 flex items-center gap-2 px-1.5 font-semibold tracking-tight text-[var(--bm-text-bright)]"
+          title="BriefMind AI — Antigravity IDE Workbench"
         >
-          <span className="flex h-[18px] w-[18px] items-center justify-center rounded-[4px] bg-[var(--bm-accent)] text-[10px] font-bold text-white">
-            B
-          </span>
+          <AntigravityBrandIcon />
         </div>
 
         {Object.entries(menus).map(([label, items]) => (
@@ -209,20 +214,20 @@ export default function TopMenuBar({ onSwitchProject }) {
               onMouseEnter={() => {
                 if (openMenu && openMenu !== label) setOpenMenu(label);
               }}
-              className={`rounded-[4px] px-2 py-1 text-[12px] leading-none transition-colors ${
+              className={`rounded-[6px] px-2.5 py-1.5 text-[13.5px] leading-none transition-colors ${
                 openMenu === label
                   ? 'bg-[var(--bm-hover)] text-[var(--bm-text-bright)]'
-                  : 'text-[var(--bm-text)] hover:bg-[var(--bm-hover)]'
+                  : 'text-[var(--bm-text)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]'
               }`}
             >
               {label}
             </button>
 
             {openMenu === label && (
-              <div className="absolute left-0 top-full mt-0.5 min-w-[230px] rounded-[6px] border border-[var(--bm-border-strong)] bg-[var(--bm-elevated)] py-1 shadow-2xl">
+              <div className="absolute left-0 top-full mt-1 min-w-[265px] rounded-[10px] border border-[var(--bm-border-strong)] bg-[var(--bm-elevated)] p-1.5 shadow-2xl">
                 {items.map((item, idx) =>
                   item.type === 'sep' ? (
-                    <div key={idx} className="my-1 h-px bg-[var(--bm-border)]" />
+                    <div key={idx} className="my-1.5 h-px bg-[var(--bm-border)]" />
                   ) : (
                     <button
                       key={item.label}
@@ -232,11 +237,11 @@ export default function TopMenuBar({ onSwitchProject }) {
                         setOpenMenu(null);
                         item.run?.();
                       }}
-                      className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[12px] text-[var(--bm-text-bright)] hover:bg-[var(--bm-accent)] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-[var(--bm-text-bright)]"
+                      className="flex w-full items-center justify-between rounded-[6px] px-3 py-1.5 text-left text-[13.5px] text-[var(--bm-text-bright)] hover:bg-[var(--bm-accent)] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-[var(--bm-text-bright)]"
                     >
                       <span>{item.label}</span>
                       {item.shortcut && (
-                        <span className="ml-4 font-mono text-[10.5px] opacity-65">
+                        <span className="ml-5 font-mono text-[11.5px] opacity-70">
                           {item.shortcut}
                         </span>
                       )}
@@ -254,27 +259,27 @@ export default function TopMenuBar({ onSwitchProject }) {
         <button
           type="button"
           onClick={() => wb.setCommandPaletteOpen(true)}
-          className="flex h-[24px] w-full max-w-[420px] items-center justify-center gap-2 rounded-[6px] border border-[var(--bm-border-strong)] bg-[var(--bm-composer)] px-3 text-[11.5px] text-[var(--bm-text-secondary)] hover:border-[var(--bm-text-muted)] hover:text-[var(--bm-text-bright)]"
+          className="flex h-[30px] w-full max-w-[460px] items-center justify-center gap-2.5 rounded-[8px] border border-[var(--bm-border-strong)] bg-[var(--bm-composer)] px-3.5 text-[13px] text-[var(--bm-text-secondary)] transition-colors hover:border-[var(--bm-text-muted)] hover:text-[var(--bm-text-bright)]"
         >
-          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--bm-text-muted)]" />
+          <Search className="h-4 w-4 shrink-0 text-[var(--bm-text-muted)]" />
           <span className="truncate">
-            {activeProject ? `${activeProject.title} — BriefMind` : 'Search BriefMind...'}
+            {activeProject ? `${activeProject.title} — BriefMind` : 'Search commands & files...'}
           </span>
-          <span className="ml-auto font-mono text-[10px] text-[var(--bm-text-muted)]">
+          <span className="ml-auto rounded-[4px] border border-[var(--bm-border)] bg-[var(--bm-panel)] px-1.5 py-0.5 font-mono text-[11px] leading-none text-[var(--bm-text-muted)]">
             Ctrl+K
           </span>
         </button>
       </div>
 
-      {/* Right: Project Selector + Exact 3 Layout Toggles + Theme/Account */}
-      <div className="flex items-center gap-1">
+      {/* Right: Workspace Switcher + 3 Layout Toggles + Theme/Settings/Account */}
+      <div className="flex items-center gap-1.5">
         {projects.length > 0 && (
           <div className="relative flex items-center">
             <select
               value={activeProjectId || ''}
               onChange={(e) => onSwitchProject(e.target.value)}
               title="Switch active project"
-              className="h-[24px] max-w-[165px] appearance-none truncate rounded-[4px] border border-[var(--bm-border)] bg-[var(--bm-composer)] pl-2 pr-6 text-[11.5px] text-[var(--bm-text-bright)] outline-none hover:border-[var(--bm-border-strong)]"
+              className="h-[30px] max-w-[190px] appearance-none truncate rounded-[7px] border border-[var(--bm-border-strong)] bg-[var(--bm-composer)] pl-2.5 pr-7 text-[13px] font-medium text-[var(--bm-text-bright)] outline-none transition-colors hover:border-[var(--bm-text-muted)]"
             >
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -282,91 +287,98 @@ export default function TopMenuBar({ onSwitchProject }) {
                 </option>
               ))}
             </select>
-            <ChevronDown className="pointer-events-none absolute right-1.5 h-3 w-3 text-[var(--bm-text-muted)]" />
+            <ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-[var(--bm-text-muted)]" />
           </div>
         )}
 
-        <div className="mx-1 h-3.5 w-px bg-[var(--bm-border)]" />
+        <div className="mx-0.5 h-4 w-px bg-[var(--bm-border)]" />
 
-        {/* Exact 3 Antigravity / VS Code Layout Toggle Buttons */}
+        {/* Exact 3 Antigravity Layout Toggles */}
         <button
           type="button"
           onClick={() => wb.toggleExplorer()}
           title="Toggle Primary Side Bar"
-          className={`flex h-[24px] w-[24px] items-center justify-center rounded-[4px] ${
+          className={`flex h-[30px] w-[30px] items-center justify-center rounded-[6px] transition-colors ${
             wb.explorerVisible
               ? 'bg-[var(--bm-hover)] text-[var(--bm-text-bright)]'
               : 'text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]'
           }`}
         >
-          <PanelLeft className="h-[15px] w-[15px]" strokeWidth={1.7} />
+          <PanelLeft className="h-[17px] w-[17px]" strokeWidth={1.7} />
         </button>
         <button
           type="button"
           onClick={() => wb.toggleTerminal()}
           title="Toggle Bottom Panel (Ctrl+`)"
-          className={`flex h-[24px] w-[24px] items-center justify-center rounded-[4px] ${
+          className={`flex h-[30px] w-[30px] items-center justify-center rounded-[6px] transition-colors ${
             wb.terminalVisible
               ? 'bg-[var(--bm-hover)] text-[var(--bm-text-bright)]'
               : 'text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]'
           }`}
         >
-          <PanelBottom className="h-[15px] w-[15px]" strokeWidth={1.7} />
+          <PanelBottom className="h-[17px] w-[17px]" strokeWidth={1.7} />
         </button>
         <button
           type="button"
           onClick={() => wb.toggleAgentPanel()}
           title="Toggle Agent Side Panel"
-          className={`flex h-[24px] w-[24px] items-center justify-center rounded-[4px] ${
+          className={`flex h-[30px] w-[30px] items-center justify-center rounded-[6px] transition-colors ${
             wb.agentPanelVisible
-              ? 'bg-[var(--bm-hover)] text-[var(--bm-text-bright)]'
+              ? 'bg-[var(--bm-accent-subtle)] text-[var(--bm-accent)]'
               : 'text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]'
           }`}
         >
-          <PanelRight className="h-[15px] w-[15px]" strokeWidth={1.7} />
+          <PanelRight className="h-[17px] w-[17px]" strokeWidth={1.7} />
         </button>
 
-        <div className="mx-1 h-3.5 w-px bg-[var(--bm-border)]" />
+        <div className="mx-0.5 h-4 w-px bg-[var(--bm-border)]" />
 
         <button
           type="button"
           onClick={() => wb.toggleTheme()}
           title={`Switch to ${wb.theme === 'dark' ? 'Light' : 'Dark'} Theme`}
-          className="flex h-[24px] w-[24px] items-center justify-center rounded-[4px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
+          className="flex h-[30px] w-[30px] items-center justify-center rounded-[6px] text-[var(--bm-text-secondary)] transition-colors hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
         >
           {wb.theme === 'dark' ? (
-            <Sun className="h-3.5 w-3.5" />
+            <Sun className="h-4 w-4" />
           ) : (
-            <Moon className="h-3.5 w-3.5" />
+            <Moon className="h-4 w-4" />
           )}
         </button>
 
         <button
           type="button"
           onClick={() => wb.openSettings()}
-          title="Settings"
-          className="flex h-[24px] w-[24px] items-center justify-center rounded-[4px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
+          title="IDE Settings"
+          className="flex h-[30px] w-[30px] items-center justify-center rounded-[6px] text-[var(--bm-text-secondary)] transition-colors hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
         >
-          <Settings className="h-3.5 w-3.5" />
+          <Settings className="h-4 w-4" />
         </button>
 
         {currentUser ? (
           <button
             type="button"
-            onClick={logoutUser}
+            onClick={async () => {
+              await logoutUser();
+              useWorkbenchStore.getState().resetUserWorkspace();
+            }}
             title={`Signed in as ${currentUser.email} (click to sign out)`}
-            className="flex h-[24px] items-center gap-1 rounded-[4px] px-1.5 text-[11px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
+            className="flex h-[30px] items-center gap-1.5 rounded-[7px] border border-[var(--bm-border)] bg-[var(--bm-composer)] px-2 text-[12.5px] font-medium text-[var(--bm-text-bright)] transition-colors hover:border-[var(--bm-border-strong)] hover:bg-[var(--bm-hover)]"
           >
-            <LogOut className="h-3.5 w-3.5" />
+            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[var(--bm-accent)] text-[11px] font-bold text-white">
+              {userInitial}
+            </span>
+            <LogOut className="h-3.5 w-3.5 text-[var(--bm-text-muted)]" />
           </button>
         ) : (
           <button
             type="button"
             onClick={() => wb.setAuthModalOpen(true)}
             title="Sign in"
-            className="flex h-[24px] items-center gap-1 rounded-[4px] px-1.5 text-[11px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
+            className="flex h-[30px] items-center gap-1.5 rounded-[7px] border border-[var(--bm-border-strong)] bg-[var(--bm-composer)] px-2.5 text-[12.5px] font-medium text-[var(--bm-text-bright)] transition-colors hover:bg-[var(--bm-hover)]"
           >
             <LogIn className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Sign In</span>
           </button>
         )}
       </div>

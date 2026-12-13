@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
+import AuthScreen from './AuthScreen';
 import TopMenuBar from './TopMenuBar';
 import ActivityBar from './ActivityBar';
 import Sidebar from './Sidebar';
@@ -11,118 +12,6 @@ import BottomPanel from './BottomPanel';
 import AgentPanel from './AgentPanel';
 import StatusBar from './StatusBar';
 import CommandPalette from './CommandPalette';
-
-function AuthModal({ onClose }) {
-  const loginUser = useAppStore((s) => s.loginUser);
-  const registerUser = useAppStore((s) => s.registerUser);
-  const syncProjectsFromBackend = useAppStore((s) => s.syncProjectsFromBackend);
-  const [mode, setMode] = useState('login');
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    setBusy(true);
-    setError('');
-    try {
-      if (mode === 'login') {
-        await loginUser({ email: email.trim(), password });
-      } else {
-        await registerUser({ name: name.trim(), email: email.trim(), password });
-      }
-      useWorkbenchStore.getState().setAuthModalOpen(false);
-      onClose?.();
-      // Sync user projects in background after closing auth overlay so UI never stalls or blanks
-      syncProjectsFromBackend().catch(() => null);
-    } catch (err) {
-      const detail = err?.response?.data?.detail;
-      setError(
-        typeof detail === 'string'
-          ? detail
-          : Array.isArray(detail)
-            ? detail.map((d) => d.msg || String(d)).join('; ')
-            : err.message || 'Authentication failed.'
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="w-full max-w-sm rounded border border-[var(--bm-border)] bg-[var(--bm-panel)] p-4 text-[12px] text-[var(--bm-text)] shadow-xl">
-        <div className="mb-3 flex items-center justify-between">
-          <span className="font-semibold">
-            {mode === 'login' ? 'Sign In to BriefMind' : 'Create BriefMind Account'}
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded p-1 text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)]"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        {error && (
-          <div className="mb-2 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
-            {error}
-          </div>
-        )}
-
-        <form onSubmit={handleSubmit} className="space-y-2.5">
-          {mode === 'register' && (
-            <input
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Full name"
-              className="w-full rounded border border-[var(--bm-border)] bg-[var(--bm-editor)] px-2.5 py-1.5 outline-none"
-            />
-          )}
-          <input
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="Email address"
-            className="w-full rounded border border-[var(--bm-border)] bg-[var(--bm-editor)] px-2.5 py-1.5 outline-none"
-          />
-          <input
-            type="password"
-            required
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Password"
-            className="w-full rounded border border-[var(--bm-border)] bg-[var(--bm-editor)] px-2.5 py-1.5 outline-none"
-          />
-          <button
-            type="submit"
-            disabled={busy}
-            className="flex w-full items-center justify-center gap-1.5 rounded bg-[var(--bm-accent)] py-1.5 font-medium text-white hover:opacity-90 disabled:opacity-40"
-          >
-            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            {mode === 'login' ? 'Sign In' : 'Register'}
-          </button>
-        </form>
-
-        <button
-          type="button"
-          onClick={() => setMode((m) => (m === 'login' ? 'register' : 'login'))}
-          className="mt-3 w-full text-center text-[11px] text-[var(--bm-accent)] hover:underline"
-        >
-          {mode === 'login'
-            ? 'Need an account? Register'
-            : 'Already have an account? Sign in'}
-        </button>
-      </div>
-    </div>
-  );
-}
 
 function NewProjectModal({ onClose, onCreated }) {
   const createEmptyProject = useAppStore((s) => s.createEmptyProject);
@@ -147,28 +36,36 @@ function NewProjectModal({ onClose, onCreated }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="w-full max-w-md rounded-lg border border-[var(--bm-border-strong)] bg-[var(--bm-elevated)] p-4 text-[12px] text-[var(--bm-text)] shadow-2xl">
-        <div className="mb-3 flex items-center justify-between">
-          <span className="font-semibold text-[var(--bm-text-bright)]">New Project</span>
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-md rounded-xl border border-[var(--bm-border-strong)] bg-[var(--bm-elevated)] p-5 text-[14px] text-[var(--bm-text)] shadow-2xl"
+      >
+        <div className="mb-4 flex items-center justify-between">
+          <span className="text-[15px] font-semibold text-[var(--bm-text-bright)]">
+            New Workspace Project
+          </span>
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1 text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)]"
+            className="rounded-lg p-1.5 text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
         {error && (
-          <div className="mb-2 rounded border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+          <div className="mb-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[13px] text-rose-300">
             {error}
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-3">
-          <div className="space-y-1">
-            <label className="block text-[11px] font-medium text-[var(--bm-text-secondary)]">
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="block text-[13px] font-medium text-[var(--bm-text-secondary)]">
               Project / Folder Name
             </label>
             <input
@@ -178,24 +75,24 @@ function NewProjectModal({ onClose, onCreated }) {
               disabled={busy}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. my-calculator"
-              className="w-full rounded border border-[var(--bm-border-strong)] bg-[var(--bm-editor)] px-2.5 py-1.5 text-[12.5px] text-[var(--bm-text-bright)] outline-none focus:border-[var(--bm-accent)]"
+              placeholder="e.g. my-saas-dashboard"
+              className="w-full rounded-lg border border-[var(--bm-border-strong)] bg-[var(--bm-editor)] px-3 py-2 text-[14px] text-[var(--bm-text-bright)] outline-none transition-colors focus:border-[var(--bm-accent)]"
             />
           </div>
           <div className="flex justify-end gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded border border-[var(--bm-border)] px-3 py-1.5 text-[11.5px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]"
+              className="rounded-lg border border-[var(--bm-border)] px-3.5 py-2 text-[13px] font-medium text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={busy || !name.trim()}
-              className="inline-flex items-center gap-1.5 rounded bg-[var(--bm-accent)] px-3.5 py-1.5 text-[11.5px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bm-accent)] px-4 py-2 text-[13px] font-medium text-white hover:bg-[var(--bm-accent-hover)] disabled:opacity-40"
             >
-              {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {busy && <Loader2 className="h-4 w-4 animate-spin" />}
               Create Project
             </button>
           </div>
@@ -214,35 +111,47 @@ function SettingsModal({ onClose }) {
   const [urlDraft, setUrlDraft] = useState(apiBaseUrl);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="w-full max-w-md rounded-lg border border-[var(--bm-border-strong)] bg-[var(--bm-elevated)] p-4 text-[12px] text-[var(--bm-text)] shadow-2xl space-y-4">
-        <div className="flex items-center justify-between border-b border-[var(--bm-border)] pb-2.5">
-          <span className="font-semibold text-[var(--bm-text-bright)]">Settings</span>
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg rounded-xl border border-[var(--bm-border-strong)] bg-[var(--bm-elevated)] p-5 text-[14px] text-[var(--bm-text)] shadow-2xl space-y-5"
+      >
+        <div className="flex items-center justify-between border-b border-[var(--bm-border)] pb-3">
+          <span className="text-[16px] font-semibold text-[var(--bm-text-bright)]">
+            IDE Settings
+          </span>
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1 text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)]"
+            className="rounded-lg p-1.5 text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-3">
-          <div className="flex items-center justify-between">
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-4">
             <div>
-              <div className="font-medium text-[var(--bm-text-bright)]">Theme</div>
-              <div className="text-[11px] text-[var(--bm-text-muted)]">Dark or Light IDE</div>
+              <div className="text-[14px] font-medium text-[var(--bm-text-bright)]">
+                Appearance Theme
+              </div>
+              <div className="text-[12.5px] text-[var(--bm-text-muted)]">
+                Switch between Antigravity Dark and Light themes
+              </div>
             </div>
-            <div className="flex gap-1">
+            <div className="flex gap-1.5">
               {['dark', 'light'].map((m) => (
                 <button
                   key={m}
                   type="button"
                   onClick={() => wb.setTheme(m)}
-                  className={`rounded border px-2.5 py-1 text-[11px] capitalize ${
+                  className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium capitalize transition-colors ${
                     wb.theme === m
                       ? 'border-[var(--bm-accent)] bg-[var(--bm-accent-subtle)] text-[var(--bm-accent)]'
-                      : 'border-[var(--bm-border)] hover:bg-[var(--bm-hover)]'
+                      : 'border-[var(--bm-border)] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]'
                   }`}
                 >
                   {m}
@@ -251,61 +160,89 @@ function SettingsModal({ onClose }) {
             </div>
           </div>
 
-          <div className="space-y-1.5 border-t border-[var(--bm-border)] pt-3">
-            <label className="block text-[11px] font-medium text-[var(--bm-text-secondary)]">
+          <div className="flex items-center justify-between gap-4 border-t border-[var(--bm-border)] pt-4">
+            <div>
+              <div className="text-[14px] font-medium text-[var(--bm-text-bright)]">
+                Editor &amp; Terminal Font Size
+              </div>
+              <div className="text-[12.5px] text-[var(--bm-text-muted)]">
+                Adjust code legibility across editor tabs and shell
+              </div>
+            </div>
+            <div className="flex gap-1">
+              {[13, 14, 15, 16].map((sz) => (
+                <button
+                  key={sz}
+                  type="button"
+                  onClick={() => wb.setEditorFontSize(sz)}
+                  className={`rounded-lg border px-2.5 py-1.5 font-mono text-[12.5px] font-medium transition-colors ${
+                    (wb.editorFontSize || 14) === sz
+                      ? 'border-[var(--bm-accent)] bg-[var(--bm-accent-subtle)] text-[var(--bm-accent)]'
+                      : 'border-[var(--bm-border)] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]'
+                  }`}
+                >
+                  {sz}px
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2 border-t border-[var(--bm-border)] pt-4">
+            <label className="block text-[13px] font-medium text-[var(--bm-text-secondary)]">
               Backend API URL
             </label>
-            <div className="flex gap-1.5">
+            <div className="flex gap-2">
               <input
                 type="text"
                 value={urlDraft}
                 onChange={(e) => setUrlDraft(e.target.value)}
-                className="flex-1 rounded border border-[var(--bm-border-strong)] bg-[var(--bm-editor)] px-2 py-1 font-mono text-[11.5px] text-[var(--bm-text-bright)] outline-none"
+                className="flex-1 rounded-lg border border-[var(--bm-border-strong)] bg-[var(--bm-editor)] px-3 py-2 font-mono text-[13px] text-[var(--bm-text-bright)] outline-none focus:border-[var(--bm-accent)]"
               />
               <button
                 type="button"
                 onClick={() => setApiBaseUrl(urlDraft)}
-                className="rounded bg-[var(--bm-accent)] px-2.5 py-1 text-[11px] font-medium text-white"
+                className="rounded-lg bg-[var(--bm-accent)] px-3.5 py-2 text-[13px] font-medium text-white hover:bg-[var(--bm-accent-hover)]"
               >
                 Save
               </button>
             </div>
           </div>
 
-          <div className="flex items-center justify-between border-t border-[var(--bm-border)] pt-3">
+          <div className="flex items-center justify-between gap-4 border-t border-[var(--bm-border)] pt-4">
             <div>
-              <div className="font-medium text-[var(--bm-text-bright)]">
+              <div className="text-[14px] font-medium text-[var(--bm-text-bright)]">
                 Advanced Developer Controls
               </div>
-              <div className="text-[11px] text-[var(--bm-text-muted)]">
-                Show MCP activity and internal tool traces
+              <div className="text-[12.5px] text-[var(--bm-text-muted)]">
+                Show MCP activity tab and internal agent tool traces
               </div>
             </div>
             <button
               type="button"
               onClick={() => wb.toggleDeveloperMode()}
-              className={`rounded border px-2.5 py-1 text-[11px] font-medium ${
+              className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium transition-colors ${
                 wb.developerMode
                   ? 'border-[var(--bm-accent)] bg-[var(--bm-accent-subtle)] text-[var(--bm-accent)]'
                   : 'border-[var(--bm-border)] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]'
               }`}
             >
-              {wb.developerMode ? 'On' : 'Off'}
+              {wb.developerMode ? 'Enabled' : 'Disabled'}
             </button>
           </div>
 
-          <div className="flex items-center justify-between border-t border-[var(--bm-border)] pt-3">
-            <span className="text-[11.5px] text-[var(--bm-text-secondary)]">
+          <div className="flex items-center justify-between border-t border-[var(--bm-border)] pt-4">
+            <span className="truncate text-[13.5px] text-[var(--bm-text-secondary)]">
               {currentUser ? currentUser.email : 'Local workspace session'}
             </span>
             {currentUser ? (
               <button
                 type="button"
                 onClick={async () => {
+                  onClose();
                   await logoutUser();
                   useWorkbenchStore.getState().resetUserWorkspace();
                 }}
-                className="rounded border border-rose-500/40 px-2.5 py-1 text-[11px] text-rose-300"
+                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-1.5 text-[13px] font-medium text-rose-400 hover:bg-rose-500/20"
               >
                 Sign Out
               </button>
@@ -316,7 +253,7 @@ function SettingsModal({ onClose }) {
                   onClose();
                   wb.setAuthModalOpen(true);
                 }}
-                className="rounded border border-[var(--bm-border-strong)] px-2.5 py-1 text-[11px] text-[var(--bm-text-bright)] hover:bg-[var(--bm-hover)]"
+                className="rounded-lg border border-[var(--bm-border-strong)] px-3.5 py-1.5 text-[13px] font-medium text-[var(--bm-text-bright)] hover:bg-[var(--bm-hover)]"
               >
                 Sign In
               </button>
@@ -494,20 +431,13 @@ export default function BriefMindWorkbench() {
   };
 
   if (authRequired && !currentUser) {
-    return (
-      <div
-        data-theme={wb.theme}
-        className="flex h-screen w-screen items-center justify-center bg-[var(--bm-bg)] text-[var(--bm-text)]"
-      >
-        <AuthModal onClose={() => wb.setAuthModalOpen(false)} />
-      </div>
-    );
+    return <AuthScreen isModal={false} />;
   }
 
   return (
     <div
       data-theme={wb.theme}
-      className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bm-bg)] text-[var(--bm-text)]"
+      className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bm-bg)] text-[14px] text-[var(--bm-text)]"
     >
       {/* Top Application Menu Bar */}
       <TopMenuBar onSwitchProject={handleSwitchProject} />
@@ -524,7 +454,7 @@ export default function BriefMindWorkbench() {
             <div
               onMouseDown={startResize('sidebar')}
               title="Resize explorer"
-              className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[var(--bm-accent)]/50"
+              className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--bm-accent)]/60"
             />
           </>
         )}
@@ -541,20 +471,20 @@ export default function BriefMindWorkbench() {
               <div
                 onMouseDown={startResize('terminal')}
                 title="Resize terminal panel"
-                className="h-1 shrink-0 cursor-row-resize bg-transparent hover:bg-[var(--bm-accent)]/50"
+                className="h-[3px] shrink-0 cursor-row-resize bg-transparent transition-colors hover:bg-[var(--bm-accent)]/60"
               />
               <BottomPanel />
             </>
           )}
         </div>
 
-        {/* Right Persistent Agent Panel */}
+        {/* Right Persistent Antigravity Agent Panel */}
         {wb.agentPanelVisible && (
           <>
             <div
               onMouseDown={startResize('agent')}
               title="Resize agent panel"
-              className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[var(--bm-accent)]/50"
+              className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--bm-accent)]/60"
             />
             <AgentPanel
               key={activeProjectId || 'briefmind-no-project'}
@@ -572,7 +502,10 @@ export default function BriefMindWorkbench() {
         <CommandPalette onSwitchProject={handleSwitchProject} />
       )}
       {wb.authModalOpen && (
-        <AuthModal onClose={() => wb.setAuthModalOpen(false)} />
+        <AuthScreen
+          isModal
+          onClose={() => wb.setAuthModalOpen(false)}
+        />
       )}
       {wb.settingsModalOpen && (
         <SettingsModal onClose={() => wb.setSettingsModalOpen(false)} />

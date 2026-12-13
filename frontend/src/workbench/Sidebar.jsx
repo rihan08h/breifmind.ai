@@ -49,10 +49,10 @@ function fileIconColor(name = '') {
 function FileIcon({ name }) {
   const ext = name.split('.').pop()?.toLowerCase();
   const color = fileIconColor(name);
-  if (ext === 'json') return <FileJson className={`h-3.5 w-3.5 shrink-0 ${color}`} />;
+  if (ext === 'json') return <FileJson className={`h-4 w-4 shrink-0 ${color}`} />;
   if (ext === 'md' || ext === 'txt')
-    return <FileText className={`h-3.5 w-3.5 shrink-0 ${color}`} />;
-  return <FileCode2 className={`h-3.5 w-3.5 shrink-0 ${color}`} />;
+    return <FileText className={`h-4 w-4 shrink-0 ${color}`} />;
+  return <FileCode2 className={`h-4 w-4 shrink-0 ${color}`} />;
 }
 
 function buildTree(paths, folders = []) {
@@ -133,25 +133,25 @@ function FileTreeNode({
             onSelectFolder(node.path);
             setExpanded((v) => !v);
           }}
-          style={{ paddingLeft: `${depth * 12 + 8}px` }}
-          className={`group flex h-[22px] w-full cursor-pointer items-center justify-between pr-2 text-left text-[12.5px] ${
+          style={{ paddingLeft: `${depth * 14 + 10}px` }}
+          className={`group mx-1.5 flex h-[28px] cursor-pointer items-center justify-between rounded-[6px] pr-2 text-left text-[13.5px] transition-colors ${
             isFolderSelected
-              ? 'bg-[var(--bm-accent-subtle)] text-[var(--bm-text-bright)]'
+              ? 'bg-[var(--bm-active-row)] text-[var(--bm-text-bright)]'
               : 'text-[var(--bm-text)] hover:bg-[var(--bm-hover)]'
           }`}
         >
           <div className="flex min-w-0 items-center gap-1.5">
             {expanded ? (
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--bm-text-muted)]" />
+              <ChevronDown className="h-4 w-4 shrink-0 text-[var(--bm-text-muted)]" />
             ) : (
-              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--bm-text-muted)]" />
+              <ChevronRight className="h-4 w-4 shrink-0 text-[var(--bm-text-muted)]" />
             )}
             {expanded ? (
-              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-400/85" />
+              <FolderOpen className="h-4 w-4 shrink-0 text-amber-400/90" />
             ) : (
-              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400/75" />
+              <Folder className="h-4 w-4 shrink-0 text-amber-400/80" />
             )}
-            <span className="truncate">{node.name}</span>
+            <span className="truncate font-medium">{node.name}</span>
           </div>
 
           <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
@@ -163,9 +163,9 @@ function FileTreeNode({
                 setExpanded(true);
                 onStartCreateInFolder('file', node.path);
               }}
-              className="rounded p-0.5 text-[var(--bm-text-muted)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
+              className="rounded p-1 text-[var(--bm-text-muted)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
             >
-              <FilePlus className="h-3 w-3" />
+              <FilePlus className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
@@ -175,9 +175,9 @@ function FileTreeNode({
                 setExpanded(true);
                 onStartCreateInFolder('folder', node.path);
               }}
-              className="rounded p-0.5 text-[var(--bm-text-muted)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
+              className="rounded p-1 text-[var(--bm-text-muted)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
             >
-              <FolderPlus className="h-3 w-3" />
+              <FolderPlus className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
@@ -186,9 +186,9 @@ function FileTreeNode({
                 e.stopPropagation();
                 onDeletePath(node.path);
               }}
-              className="rounded p-0.5 text-[var(--bm-text-muted)] hover:bg-[var(--bm-border)] hover:text-rose-400"
+              className="rounded p-1 text-[var(--bm-text-muted)] hover:bg-[var(--bm-border)] hover:text-rose-400"
             >
-              <Trash2 className="h-3 w-3" />
+              <Trash2 className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
@@ -237,8 +237,8 @@ function FileTreeNode({
                     e.preventDefault();
                     onCommitRename(file.path);
                   }}
-                  style={{ paddingLeft: `${(node.name ? depth + 1 : depth) * 12 + 12}px` }}
-                  className="flex h-[24px] items-center gap-1 pr-2"
+                  style={{ paddingLeft: `${(node.name ? depth + 1 : depth) * 14 + 14}px` }}
+                  className="mx-1.5 flex h-[30px] items-center gap-1.5 pr-2"
                 >
                   <FileIcon name={renameDraft || file.name} />
                   <input
@@ -250,7 +250,7 @@ function FileTreeNode({
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') onCancelRename();
                     }}
-                    className="h-[20px] flex-1 rounded border border-[var(--bm-accent)] bg-[var(--bm-editor)] px-1 text-[12px] text-[var(--bm-text-bright)] outline-none"
+                    className="h-[24px] flex-1 rounded-[5px] border border-[var(--bm-accent)] bg-[var(--bm-editor)] px-2 text-[13px] text-[var(--bm-text-bright)] outline-none"
                   />
                 </form>
               );
@@ -267,16 +267,16 @@ function FileTreeNode({
                   onSelectFolder(parentDir);
                   onOpenFile(file.path);
                 }}
-                style={{ paddingLeft: `${(node.name ? depth + 1 : depth) * 12 + 14}px` }}
-                className={`group flex h-[22px] cursor-pointer items-center justify-between pr-2 text-[12.5px] ${
+                style={{ paddingLeft: `${(node.name ? depth + 1 : depth) * 14 + 18}px` }}
+                className={`group mx-1.5 flex h-[28px] cursor-pointer items-center justify-between rounded-[6px] pr-2 text-[13.5px] transition-colors ${
                   isActive
-                    ? 'bg-[var(--bm-accent-subtle)] text-[var(--bm-text-bright)]'
+                    ? 'bg-[var(--bm-active-row)] font-medium text-[var(--bm-text-bright)]'
                     : 'text-[var(--bm-text)] hover:bg-[var(--bm-hover)]'
                 }`}
               >
-                <div className="flex min-w-0 items-center gap-1.5">
+                <div className="flex min-w-0 items-center gap-2">
                   <FileIcon name={file.name} />
-                  <span className={`truncate ${change === 'modified' ? 'text-amber-200' : ''}`}>
+                  <span className={`truncate ${change === 'modified' ? 'text-amber-300' : ''}`}>
                     {file.name}
                   </span>
                 </div>
@@ -288,9 +288,9 @@ function FileTreeNode({
                       e.stopPropagation();
                       onStartRename(file.path);
                     }}
-                    className="hidden rounded p-0.5 text-[var(--bm-text-muted)] hover:text-[var(--bm-text-bright)] group-hover:inline-flex"
+                    className="hidden rounded p-1 text-[var(--bm-text-muted)] hover:text-[var(--bm-text-bright)] group-hover:inline-flex"
                   >
-                    <Pencil className="h-3 w-3" />
+                    <Pencil className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
@@ -299,12 +299,12 @@ function FileTreeNode({
                       e.stopPropagation();
                       onDeletePath(file.path);
                     }}
-                    className="hidden rounded p-0.5 text-[var(--bm-text-muted)] hover:text-rose-400 group-hover:inline-flex"
+                    className="hidden rounded p-1 text-[var(--bm-text-muted)] hover:text-rose-400 group-hover:inline-flex"
                   >
-                    <Trash2 className="h-3 w-3" />
+                    <Trash2 className="h-3.5 w-3.5" />
                   </button>
                   {statusChar && (
-                    <span className={`font-mono text-[10px] font-semibold ${statusColor}`}>
+                    <span className={`font-mono text-[11.5px] font-semibold ${statusColor}`}>
                       {statusChar}
                     </span>
                   )}
@@ -448,19 +448,19 @@ export default function Sidebar() {
   return (
     <aside
       style={{ width: `${wb.sidebarWidth}px` }}
-      className="flex h-full shrink-0 select-none flex-col border-r border-[var(--bm-border)] bg-[var(--bm-sidebar)] text-[12px]"
+      className="flex h-full shrink-0 select-none flex-col border-r border-[var(--bm-border)] bg-[var(--bm-sidebar)] text-[13.5px]"
     >
-      {/* EXPLORER VIEW — Exact Antigravity / VS Code Hierarchical File Tree */}
+      {/* EXPLORER VIEW — Antigravity Hierarchical File Tree */}
       {wb.activeSidebar === 'explorer' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="flex h-[35px] shrink-0 items-center justify-between px-3 text-[11px] font-medium uppercase tracking-wider text-[var(--bm-text-secondary)]">
+          <div className="flex h-[40px] shrink-0 items-center justify-between px-3.5 text-[12px] font-semibold uppercase tracking-[0.09em] text-[var(--bm-text-secondary)]">
             <span>Explorer</span>
             {wb.selectedFolder && (
               <button
                 type="button"
                 onClick={() => wb.setSelectedFolder('')}
                 title="Clear selected folder scope"
-                className="max-w-[110px] truncate rounded bg-[var(--bm-accent-subtle)] px-1.5 py-0.5 font-mono text-[10px] normal-case text-[var(--bm-accent)]"
+                className="max-w-[125px] truncate rounded-md bg-[var(--bm-accent-subtle)] px-2 py-0.5 font-mono text-[11px] normal-case tracking-normal text-[var(--bm-accent)]"
               >
                 /{wb.selectedFolder} ×
               </button>
@@ -468,19 +468,19 @@ export default function Sidebar() {
           </div>
 
           {/* Active Workspace Root Section Header */}
-          <div className="group flex h-[24px] shrink-0 items-center justify-between border-t border-[var(--bm-border)] px-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--bm-text-bright)] hover:bg-[var(--bm-hover)]">
+          <div className="group flex h-[32px] shrink-0 items-center justify-between border-y border-[var(--bm-border)] px-2 text-[12.5px] font-semibold uppercase tracking-[0.04em] text-[var(--bm-text-bright)] hover:bg-[var(--bm-hover)]">
             <button
               type="button"
               onClick={() => {
                 wb.setSelectedFolder('');
                 setRootExpanded((v) => !v);
               }}
-              className="flex min-w-0 flex-1 items-center gap-1 text-left"
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
             >
               {rootExpanded ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                <ChevronDown className="h-4 w-4 shrink-0 text-[var(--bm-text-secondary)]" />
               ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                <ChevronRight className="h-4 w-4 shrink-0 text-[var(--bm-text-secondary)]" />
               )}
               <span className="truncate">
                 {activeProject ? activeProject.title : 'WORKSPACE'}
@@ -496,9 +496,9 @@ export default function Sidebar() {
                     : 'New File'
                 }
                 onClick={() => startCreate('file', wb.selectedFolder || '')}
-                className="rounded p-0.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
+                className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
               >
-                <FilePlus className="h-3.5 w-3.5" />
+                <FilePlus className="h-4 w-4" />
               </button>
               <button
                 type="button"
@@ -508,25 +508,25 @@ export default function Sidebar() {
                     : 'New Folder'
                 }
                 onClick={() => startCreate('folder', wb.selectedFolder || '')}
-                className="rounded p-0.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
+                className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
               >
-                <FolderPlus className="h-3.5 w-3.5" />
+                <FolderPlus className="h-4 w-4" />
               </button>
               <button
                 type="button"
                 title="Refresh Explorer"
                 onClick={handleRefresh}
-                className="rounded p-0.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
+                className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
               >
-                <RefreshCw className="h-3 w-3" />
+                <RefreshCw className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
                 title="Collapse Folders"
                 onClick={() => setCollapseVersion((v) => v + 1)}
-                className="rounded p-0.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
+                className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-border)] hover:text-[var(--bm-text-bright)]"
               >
-                <ChevronsDownUp className="h-3.5 w-3.5" />
+                <ChevronsDownUp className="h-4 w-4" />
               </button>
             </div>
           </div>
@@ -534,9 +534,9 @@ export default function Sidebar() {
           {createKind && (
             <form
               onSubmit={handleCreateSubmit}
-              className="space-y-1 border-b border-[var(--bm-border)] bg-[var(--bm-panel)] px-2 py-1.5"
+              className="space-y-1.5 border-b border-[var(--bm-border)] bg-[var(--bm-panel)] px-2.5 py-2"
             >
-              <div className="flex items-center justify-between text-[10.5px] text-[var(--bm-text-muted)]">
+              <div className="flex items-center justify-between text-[12px] text-[var(--bm-text-muted)]">
                 <span>
                   New {createKind} in{' '}
                   <span className="font-mono text-[var(--bm-accent)]">
@@ -544,7 +544,7 @@ export default function Sidebar() {
                   </span>
                 </span>
               </div>
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1.5">
                 <input
                   type="text"
                   autoFocus
@@ -560,12 +560,12 @@ export default function Sidebar() {
                   placeholder={
                     createKind === 'folder' ? 'components' : 'main.py or index.html'
                   }
-                  className="min-w-0 flex-1 rounded border border-[var(--bm-accent)] bg-[var(--bm-editor)] px-2 py-1 text-[12px] text-[var(--bm-text-bright)] outline-none"
+                  className="min-w-0 flex-1 rounded-[6px] border border-[var(--bm-accent)] bg-[var(--bm-editor)] px-2.5 py-1 text-[13px] text-[var(--bm-text-bright)] outline-none"
                 />
                 <button
                   type="submit"
                   disabled={createBusy || !createName.trim()}
-                  className="rounded bg-[var(--bm-accent)] px-2 py-1 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                  className="rounded-[6px] bg-[var(--bm-accent)] px-2.5 py-1 text-[12.5px] font-medium text-white hover:opacity-90 disabled:opacity-40"
                 >
                   Add
                 </button>
@@ -575,13 +575,13 @@ export default function Sidebar() {
                     setCreateKind(null);
                     setCreateError('');
                   }}
-                  className="rounded px-1.5 py-1 text-[11px] text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)]"
+                  className="rounded px-1.5 py-1 text-[13px] text-[var(--bm-text-muted)] hover:bg-[var(--bm-hover)]"
                 >
                   ×
                 </button>
               </div>
               {createError && (
-                <div className="text-[10.5px] text-rose-400">{createError}</div>
+                <div className="text-[12px] text-rose-400">{createError}</div>
               )}
             </form>
           )}
@@ -589,12 +589,12 @@ export default function Sidebar() {
           {rootExpanded && (
             <div
               onClick={() => wb.setSelectedFolder('')}
-              className="min-h-0 flex-1 overflow-y-auto py-1"
+              className="min-h-0 flex-1 overflow-y-auto py-1.5"
             >
               {wb.buildFiles.length === 0 && (wb.buildFolders?.length || 0) === 0 ? (
-                <div className="px-3 py-3 text-[11.5px] leading-relaxed text-[var(--bm-text-muted)]">
-                  No files yet. Click + above to create files/folders or describe what you want to
-                  build in chat.
+                <div className="px-4 py-4 text-[13px] leading-relaxed text-[var(--bm-text-muted)]">
+                  No files yet. Click the icons above to add files or describe what you want to
+                  build in the Agent panel.
                 </div>
               ) : (
                 <FileTreeNode
@@ -626,25 +626,25 @@ export default function Sidebar() {
       {/* SEARCH VIEW */}
       {wb.activeSidebar === 'search' && (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex h-[35px] shrink-0 items-center px-3 text-[11px] font-medium uppercase tracking-wider text-[var(--bm-text-secondary)]">
+          <div className="flex h-[40px] shrink-0 items-center px-3.5 text-[12px] font-semibold uppercase tracking-[0.09em] text-[var(--bm-text-secondary)]">
             Search
           </div>
-          <div className="border-y border-[var(--bm-border)] p-2">
-            <div className="flex items-center gap-1.5 rounded border border-[var(--bm-border-strong)] bg-[var(--bm-editor)] px-2 py-1">
-              <Search className="h-3.5 w-3.5 text-[var(--bm-text-muted)]" />
+          <div className="border-y border-[var(--bm-border)] p-2.5">
+            <div className="flex items-center gap-2 rounded-[8px] border border-[var(--bm-border-strong)] bg-[var(--bm-editor)] px-2.5 py-1.5 focus-within:border-[var(--bm-accent)]">
+              <Search className="h-4 w-4 text-[var(--bm-text-muted)]" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search workspace files..."
-                className="w-full bg-transparent text-[12px] text-[var(--bm-text-bright)] outline-none"
+                className="w-full bg-transparent text-[13.5px] text-[var(--bm-text-bright)] outline-none placeholder:text-[var(--bm-text-muted)]"
               />
             </div>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-1">
+          <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
             {searchQuery.trim() && filteredFiles.length === 0 ? (
-              <div className="px-2 py-2 text-[11.5px] text-[var(--bm-text-muted)]">
-                No matching files.
+              <div className="px-3 py-3 text-[13px] text-[var(--bm-text-muted)]">
+                No matching files found.
               </div>
             ) : (
               filteredFiles.map((filePath) => (
@@ -652,7 +652,7 @@ export default function Sidebar() {
                   key={filePath}
                   type="button"
                   onClick={() => wb.activeBuildId && wb.openFile(wb.activeBuildId, filePath)}
-                  className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-[12px] text-[var(--bm-text)] hover:bg-[var(--bm-hover)]"
+                  className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[13.5px] text-[var(--bm-text)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
                 >
                   <FileIcon name={filePath} />
                   <span className="truncate">{filePath}</span>

@@ -28,8 +28,8 @@ export default function CommandPalette({ onSwitchProject }) {
       },
       {
         id: 'open-settings',
-        label: 'Preferences: Open Settings',
-        hint: 'Theme, Backend, Developer',
+        label: 'Preferences: Open IDE Settings',
+        hint: 'Theme, Font Size, Backend',
         run: () => wb.openSettings(),
       },
       {
@@ -47,7 +47,7 @@ export default function CommandPalette({ onSwitchProject }) {
       {
         id: 'toggle-terminal',
         label: 'Layout: Toggle Bottom Terminal',
-        hint: 'Panel',
+        hint: 'Ctrl+`',
         run: () => wb.toggleTerminal(),
       },
       {
@@ -59,7 +59,7 @@ export default function CommandPalette({ onSwitchProject }) {
       ...wb.buildFiles.map((f) => ({
         id: `file:${f}`,
         label: `File: ${f}`,
-        hint: 'Open in Monaco',
+        hint: 'Open in Editor',
         run: () => wb.openFile(wb.activeBuildId, f),
       })),
       ...projects.map((p) => ({
@@ -84,42 +84,51 @@ export default function CommandPalette({ onSwitchProject }) {
   return (
     <div
       onClick={() => wb.setCommandPaletteOpen(false)}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-16"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 px-4 pt-20 backdrop-blur-xs"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl overflow-hidden rounded-md border border-[var(--bm-border)] bg-[var(--bm-sidebar)] shadow-2xl"
+        className="w-full max-w-2xl overflow-hidden rounded-xl border border-[var(--bm-border-strong)] bg-[var(--bm-elevated)] shadow-2xl"
       >
-        <div className="flex items-center gap-2 border-b border-[var(--bm-border)] px-3 py-2">
-          <Command className="h-3.5 w-3.5 text-[var(--bm-text-muted)]" />
+        <div className="flex items-center gap-2.5 border-b border-[var(--bm-border)] px-4 py-3">
+          <Command className="h-4 w-4 text-[var(--bm-accent)]" />
           <input
             autoFocus
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Run a workbench command, open a file, or switch projects..."
-            className="flex-1 bg-transparent text-xs text-[var(--bm-text)] placeholder-[var(--bm-text-muted)] focus:outline-none"
+            placeholder="Run a command, open a file, or switch projects..."
+            className="flex-1 bg-transparent text-[14.5px] text-[var(--bm-text-bright)] placeholder-[var(--bm-text-muted)] focus:outline-none"
           />
+          <kbd className="rounded border border-[var(--bm-border)] bg-[var(--bm-panel)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--bm-text-muted)]">
+            ESC
+          </kbd>
         </div>
-        <div className="max-h-80 overflow-y-auto p-1">
-          {commands.map((cmd) => (
-            <button
-              key={cmd.id}
-              type="button"
-              disabled={cmd.disabled}
-              onClick={() => {
-                wb.setCommandPaletteOpen(false);
-                setQuery('');
-                cmd.run();
-              }}
-              className="flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs text-[var(--bm-text)] hover:bg-[var(--bm-hover)] disabled:opacity-40"
-            >
-              <span className="truncate">{cmd.label}</span>
-              <span className="ml-3 shrink-0 font-mono text-[10px] text-[var(--bm-text-muted)]">
-                {cmd.hint}
-              </span>
-            </button>
-          ))}
+        <div className="max-h-96 overflow-y-auto p-1.5">
+          {commands.length === 0 ? (
+            <div className="px-3 py-4 text-center text-[13.5px] text-[var(--bm-text-muted)]">
+              No matching commands found.
+            </div>
+          ) : (
+            commands.map((cmd) => (
+              <button
+                key={cmd.id}
+                type="button"
+                disabled={cmd.disabled}
+                onClick={() => {
+                  wb.setCommandPaletteOpen(false);
+                  setQuery('');
+                  cmd.run();
+                }}
+                className="flex w-full items-center justify-between rounded-[8px] px-3 py-2 text-left text-[13.5px] text-[var(--bm-text)] transition-colors hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)] disabled:opacity-40"
+              >
+                <span className="truncate">{cmd.label}</span>
+                <span className="ml-4 shrink-0 rounded bg-[var(--bm-panel)] px-2 py-0.5 font-mono text-[11.5px] text-[var(--bm-text-muted)]">
+                  {cmd.hint}
+                </span>
+              </button>
+            ))
+          )}
         </div>
       </div>
     </div>
