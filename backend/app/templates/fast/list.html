@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<style>
+*{box-sizing:border-box}body{background:#f1f5f1;color:#193c35;font:16px system-ui;margin:0}
+main{margin:8vh auto;padding:clamp(16px,5vw,42px);max-width:670px;background:white;border-radius:22px;box-shadow:0 16px 60px #14382c10}
+h1{font-size:2.2rem;margin:0}p{color:#506962}form,li{display:flex;gap:8px;align-items:center}
+input,button{font:inherit;padding:10px;border-radius:9px;border:1px solid #cad6d0}
+input[type=text],span{min-width:0;flex:1;overflow-wrap:anywhere}
+input[type=checkbox]{width:20px;height:20px;accent-color:#126b54}
+input:checked+span{text-decoration:line-through;color:#637873}
+button{cursor:pointer;background:#eff6f2;border:0;color:#185747}
+button:hover{background:#d9ede2}form button,li button:first-of-type:hover{background:#126b54;color:white}
+ul{list-style:none;padding:0}li{padding:14px 0;border-bottom:1px solid #e2ebe7;flex-wrap:wrap}
+li button{font-size:14px}li button:last-child{color:#962f39;background:#fff1ef}
+@media(max-width:440px){main{margin:12px}li span,li input[type=text]{flex-basis:75%}}
+</style></head><body><main>
+<h1>__TITLE__</h1><p id="progress" aria-live="polite"></p>
+<form><input type="text" aria-label="New item" placeholder="Add an item" required maxlength="240"><button>Add</button></form>
+<ul></ul><small role="status"></small></main>
+<script>
+const key='briefmind:__KEY__', list=document.querySelector('ul'), form=document.querySelector('form');
+const draft=form.querySelector('input'), notice=document.querySelector('small');
+let items=[];
+try{
+  const saved=JSON.parse(localStorage.getItem(key)||'[]');
+  if(!Array.isArray(saved)||!saved.every(x=>x&&typeof x.name==='string'&&typeof x.done==='boolean'))throw Error();
+  items=saved;
+}catch{notice.textContent='Could not restore saved items.'}
+function save(){
+  try{localStorage.setItem(key,JSON.stringify(items));notice.textContent='Saved in this browser.'}
+  catch{notice.textContent='Storage unavailable. Changes will only last until reload.'}
+}
+function count(){
+  document.querySelector('#progress').textContent=items.length?
+    items.filter(x=>x.done).length+' of '+items.length+' complete':'Add your first item below.';
+}
+function draw(){
+  list.replaceChildren();count();
+  for(const item of items){
+    const row=document.createElement('li'), check=document.createElement('input');
+    const label=document.createElement('span'), edit=document.createElement('button'), remove=document.createElement('button');
+    check.type='checkbox';check.checked=item.done;check.setAttribute('aria-label','Complete '+item.name);
+    check.onchange=()=>{item.done=check.checked;save();count()};
+    label.textContent=item.name;edit.textContent='Edit';remove.textContent='Delete';
+    remove.onclick=()=>{items=items.filter(x=>x!==item);save();draw()};
+    edit.onclick=()=>{
+      const field=document.createElement('input');
+      field.type='text';field.maxLength=240;field.value=item.name;field.setAttribute('aria-label','Edit item');
+      label.replaceWith(field);field.focus();edit.textContent='Save';remove.textContent='Cancel';
+      remove.onclick=draw;
+      edit.onclick=()=>{if(field.value.trim()){item.name=field.value.trim();save();draw()}};
+      field.onkeydown=e=>{if(e.key==='Enter')edit.click();if(e.key==='Escape')draw()};
+    };
+    row.append(check,label,edit,remove);list.append(row);
+  }
+}
+form.onsubmit=e=>{
+  e.preventDefault();if(!draft.value.trim())return;
+  items.push({name:draft.value.trim(),done:false});draft.value='';save();draw();draft.focus();
+};draw();
+</script></body></html>

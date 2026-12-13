@@ -1,0 +1,31 @@
+<main style="max-width:380px;margin:5vh auto"><h2>Calculator</h2><article>
+<output aria-live="polite" style="display:block;overflow-wrap:anywhere;text-align:right;font-size:2rem;margin-bottom:18px">0</output>
+<div id="keys" style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px"></div></article></main>
+<script>
+const out=document.querySelector('output'),keys=document.querySelector('#keys');
+let left=null,op='',fresh=true;
+function press(k){
+  if(k==='C'||out.value==='Error'){left=null;op='';fresh=true;out.value='0';if(!/^[0-9.]$/.test(k))return}
+  if(k==='⌫'){if(!fresh)out.value=out.value.slice(0,-1)||'0';return}
+  if(/^[0-9.]$/.test(k)){
+    let s=fresh?'0':out.value;fresh=false;
+    if(s.length>=14||k==='.'&&s.includes('.'))return;
+    out.value=s==='0'&&k!=='.'?k:s+k;return
+  }
+  const x=Number(out.value);
+  if(op&&!fresh){
+    const value=op==='+'?left+x:op==='−'?left-x:op==='×'?left*x:left/x;
+    if(!Number.isFinite(value)){out.value='Error';return}
+    out.value=String(Number(value.toPrecision(12)));
+  }
+  left=Number(out.value);op=k==='='?'':k;fresh=true
+}
+for(const k of 'C⌫÷×789−456+123=0.'){
+  const btn=document.createElement('button');btn.textContent=k;btn.onclick=()=>press(k);
+  btn.style.padding='14px 2px';if(k==='0')btn.style.gridColumn='span 3';keys.append(btn)
+}
+document.addEventListener('keydown',e=>{
+  const k=({'*':'×','/':'÷','-':'−','Enter':'=','Escape':'C','Backspace':'⌫'})[e.key]||e.key;
+  if(!e.ctrlKey&&!e.metaKey&&k.length===1&&'0123456789.C⌫÷×−+='.includes(k)){e.preventDefault();press(k)}
+});
+</script>
