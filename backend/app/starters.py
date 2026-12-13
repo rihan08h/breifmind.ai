@@ -92,3 +92,29 @@ def brief(spec, headings):
         acceptance_criteria=f'Open index.html at phone and desktop widths. {check}')
     return [BriefSection(number=i, key=k, title=t, content=content[k])
             for i, (k, t) in enumerate(headings, 1)]
+
+
+def browser_enabled():
+    return (os.getenv('BRIEFMIND_BROWSER_PREVIEW') == '1'
+            and os.getenv('AUTH_REQUIRED', '').strip().lower() in ('1', 'true', 'yes'))
+
+
+def browser_document(project, model, workspace):
+    """Only serve the exact reviewed starter. Never insert user edits into srcdoc."""
+    spec = match(project.original_prompt, 'fast', None)
+    if not spec or model != 'local:starter-' + spec[0]:
+        return None
+    expected = files(spec, project.id)
+    if any(workspace.read_file(name).get('content') != content
+           for name, content in expected.items()):
+        return None
+    html = expected['index.html']
+    if spec[0] == 'list':
+        html = html.replace('Could not restore saved items.', 'Preview items last until reload.')
+    if 'metrics.js' in expected:
+        html = html.replace('<script src="metrics.js"></script>',
+                            '<script>' + expected['metrics.js'] + '</script>')
+    policy = ("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+              "img-src data:; base-uri 'none'; form-action 'none'")
+    return html.replace('<head>', '<head><meta http-equiv="Content-Security-Policy" '
+                        f'content="{policy}">', 1)

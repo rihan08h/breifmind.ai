@@ -992,6 +992,18 @@ def api_issue_build_preview_access(
     db: sqlite3.Connection = Depends(get_db),
     user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
 ):
+    if starters.browser_enabled() and _normalize_user(user):
+        _authorize_agent_build_access(build_id, user, db)
+        record = get_agent_build(db, build_id)
+        if record and record.linked_project_id and record.model_used.startswith('local:starter-'):
+            project = get_project(db, record.linked_project_id)
+            if project:
+                doc = starters.browser_document(
+                    project, record.model_used, AgentWorkspace(build_id, persist=True))
+                if doc:
+                    response.headers['Cache-Control'] = 'private, no-store'
+                    return {'browser_document': doc}
+                raise HTTPException(409, 'Starter changed. A separate runtime is needed for custom code.')
     preview_status = runtime_isolation_status()
     if not preview_status['preview_available']:
         raise HTTPException(
@@ -2475,7 +2487,12 @@ async def _run_autonomous_build_task(
 
         runtime_status: Optional[dict[str, Any]] = None
         preview_started = perf_counter()
-        if start_preview:
+        browser_preview = bool(start_preview and spec and starters.browser_enabled()
+                               and starters.browser_document(project, model_used, pre_workspace))
+        if browser_preview:
+            steps.append({'stage': 'preview', 'status': 'done',
+                          'detail': 'Starter files verified for an isolated browser preview.'})
+        elif start_preview:
             for preview_attempt in range(2):
                 update_agent_task_status(
                     db,
@@ -2594,6 +2611,7 @@ async def _run_autonomous_build_task(
                 'complete': True,
                 'file_count': len(generated_files),
             },
+            'browser_preview': browser_preview,
             'runtime': runtime_status,
             'application_ready': bool(
                 runtime_status
@@ -2609,7 +2627,7 @@ async def _run_autonomous_build_task(
             task_id,
             status='COMPLETED',
             stage_code='completed',
-            stage_label='Application ready',
+            stage_label='Browser preview prepared' if browser_preview else 'Application ready',
             model_used=model_used,
             provider=provider_used,
             file_count=len(build_record.files),
