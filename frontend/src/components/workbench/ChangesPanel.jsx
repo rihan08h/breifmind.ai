@@ -63,10 +63,10 @@ export default function ChangesPanel({ buildId, onAfterRevert, onOpenDiff }) {
   const activeChange = (data?.changes || []).find((c) => c.path === selectedPath);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col text-xs">
-      <div className="flex items-center justify-between border-b border-[var(--bm-border)] px-3 py-2">
-        <span className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-[var(--bm-text-secondary)]">
-          <GitCompare className="h-3.5 w-3.5 text-[var(--bm-accent)]" />
+    <div className="flex min-h-0 flex-1 flex-col text-[13.5px]">
+      <div className="flex h-[40px] shrink-0 items-center justify-between border-b border-[var(--bm-border)] px-3.5">
+        <span className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.09em] text-[var(--bm-text-secondary)]">
+          <GitCompare className="h-4 w-4 text-[var(--bm-accent)]" />
           Changes ({data?.total_changes ?? 0})
         </span>
         <div className="flex items-center gap-1">
@@ -75,34 +75,34 @@ export default function ChangesPanel({ buildId, onAfterRevert, onOpenDiff }) {
             disabled={busy || !buildId}
             onClick={handleCheckpoint}
             title="Save checkpoint snapshot"
-            className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+            className="rounded-md p-1.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)] disabled:opacity-40"
           >
-            <Save className="h-3.5 w-3.5" />
+            <Save className="h-4 w-4" />
           </button>
           <button
             type="button"
             disabled={busy || !buildId}
             onClick={loadChanges}
             title="Refresh diffs"
-            className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+            className="rounded-md p-1.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)] disabled:opacity-40"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-4 w-4 ${busy ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
 
       {error && (
-        <p className="border-b border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-400">
+        <p className="border-b border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[13px] text-rose-400">
           {error}
         </p>
       )}
 
-      <div className="max-h-40 overflow-y-auto border-b border-[var(--bm-border)] p-1.5 space-y-0.5">
+      <div className="max-h-52 overflow-y-auto border-b border-[var(--bm-border)] p-1.5 space-y-0.5">
         {(data?.changes || []).length === 0 ? (
-          <p className="px-2 py-2 text-[11px] text-[var(--bm-text-muted)]">
+          <p className="px-2.5 py-3 text-[13px] leading-relaxed text-[var(--bm-text-muted)]">
             {data?.baseline_snapshot_id
               ? 'Working tree matches latest checkpoint.'
-              : 'No checkpoint saved yet. Click Save icon to create baseline.'}
+              : 'No checkpoint saved yet. Click the Save icon above to capture a baseline.'}
           </p>
         ) : (
           data.changes.map((c) => (
@@ -112,16 +112,16 @@ export default function ChangesPanel({ buildId, onAfterRevert, onOpenDiff }) {
                 setSelectedPath(c.path);
                 onOpenDiff?.(c.path, c.diff || '', c.status);
               }}
-              className={`group flex cursor-pointer items-center justify-between rounded px-2 py-1 font-mono text-[11px] ${
+              className={`group flex cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 font-mono text-[12.5px] transition-colors ${
                 selectedPath === c.path
-                  ? 'bg-[var(--bm-accent-subtle)] text-[var(--bm-accent)]'
+                  ? 'bg-[var(--bm-active-row)] text-[var(--bm-text-bright)]'
                   : 'text-[var(--bm-text)] hover:bg-[var(--bm-hover)]'
               }`}
             >
               <span className="truncate">{c.path}</span>
-              <div className="flex items-center gap-1">
+              <div className="flex shrink-0 items-center gap-1.5">
                 <span
-                  className={`text-[10px] font-bold uppercase ${
+                  className={`text-[11.5px] font-bold uppercase ${
                     c.status === 'added'
                       ? 'text-emerald-400'
                       : c.status === 'deleted'
@@ -139,9 +139,9 @@ export default function ChangesPanel({ buildId, onAfterRevert, onOpenDiff }) {
                       e.stopPropagation();
                       handleRevert(c.path);
                     }}
-                    className="hidden rounded p-0.5 text-[var(--bm-text-muted)] hover:text-[var(--bm-text)] group-hover:inline-block"
+                    className="hidden rounded p-1 text-[var(--bm-text-muted)] hover:text-[var(--bm-text-bright)] group-hover:inline-flex"
                   >
-                    <RotateCcw className="h-3 w-3" />
+                    <RotateCcw className="h-3.5 w-3.5" />
                   </button>
                 )}
               </div>
@@ -151,7 +151,7 @@ export default function ChangesPanel({ buildId, onAfterRevert, onOpenDiff }) {
       </div>
 
       {activeChange && (
-        <pre className="min-h-0 flex-1 overflow-auto bg-[var(--bm-editor)] p-2.5 font-mono text-[10.5px] leading-relaxed text-[var(--bm-text-secondary)]">
+        <pre className="min-h-0 flex-1 overflow-auto bg-[var(--bm-editor)] p-3 font-mono text-[12.5px] leading-relaxed text-[var(--bm-text-secondary)]">
           {activeChange.diff || '(empty diff)'}
         </pre>
       )}

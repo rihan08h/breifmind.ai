@@ -97,16 +97,16 @@ export default function PreviewView({ buildId }) {
   const vpWidth = VIEWPORTS.find((v) => v.id === viewport)?.width || '100%';
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bm-editor)] text-[12px]">
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bm-editor)] text-[13.5px]">
       {/* Browser Bar */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--bm-border)] bg-[var(--bm-panel)] px-2.5">
+      <div className="flex h-[44px] shrink-0 items-center justify-between gap-2.5 border-b border-[var(--bm-border)] bg-[var(--bm-panel)] px-3">
         <div className="flex items-center gap-1.5">
           {!isRunning ? (
             <button
               type="button"
               disabled={!targetBuildId || busy}
               onClick={handleStart}
-              className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-[7px] bg-emerald-600 px-3 py-1.5 text-[12.5px] font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
             >
               {busy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -120,9 +120,9 @@ export default function PreviewView({ buildId }) {
               type="button"
               disabled={busy}
               onClick={handleStop}
-              className="inline-flex items-center gap-1 rounded bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-500 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-[7px] bg-rose-600 px-3 py-1.5 text-[12.5px] font-medium text-white hover:bg-rose-500 disabled:opacity-40"
             >
-              <Square className="h-3 w-3" />
+              <Square className="h-3.5 w-3.5" />
               Stop
             </button>
           )}
@@ -131,15 +131,15 @@ export default function PreviewView({ buildId }) {
             disabled={!isRunning}
             onClick={() => setReloadNonce((n) => n + 1)}
             title="Reload preview"
-            className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)] disabled:opacity-40"
+            className="rounded-[6px] p-1.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)] disabled:opacity-40"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className="h-4 w-4" />
           </button>
         </div>
 
         {/* Address Bar */}
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 rounded border border-[var(--bm-border)] bg-[var(--bm-editor)] px-2.5 py-1 font-mono text-[11px] text-[var(--bm-text-secondary)]">
-          <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--bm-text-muted)]" />
+        <div className="flex min-w-0 flex-1 items-center gap-2 rounded-[8px] border border-[var(--bm-border-strong)] bg-[var(--bm-editor)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--bm-text-secondary)]">
+          <Globe className="h-4 w-4 shrink-0 text-[var(--bm-text-muted)]" />
           <span className="truncate">
             {isRunning ? previewUrl : 'Runtime stopped — no active preview server'}
           </span>
@@ -153,13 +153,13 @@ export default function PreviewView({ buildId }) {
               type="button"
               onClick={() => setViewport(id)}
               title={label}
-              className={`rounded p-1 ${
+              className={`rounded-[6px] p-1.5 transition-colors ${
                 viewport === id
                   ? 'bg-[var(--bm-accent-subtle)] text-[var(--bm-accent)]'
-                  : 'text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]'
+                  : 'text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]'
               }`}
             >
-              <Icon className="h-3.5 w-3.5" />
+              <Icon className="h-4 w-4" />
             </button>
           ))}
           {isRunning && (
@@ -168,41 +168,41 @@ export default function PreviewView({ buildId }) {
               target="_blank"
               rel="noreferrer"
               title="Open in new tab"
-              className="rounded p-1 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text)]"
+              className="rounded-[6px] p-1.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
             >
-              <ExternalLink className="h-3.5 w-3.5" />
+              <ExternalLink className="h-4 w-4" />
             </a>
           )}
         </div>
       </div>
 
       {error && (
-        <div className="border-b border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-300">
+        <div className="border-b border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-[13px] text-rose-300">
           {error}
         </div>
       )}
 
       {/* Frame or Honest Stopped State */}
-      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[var(--bm-bg)] p-2">
+      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[var(--bm-bg)] p-3">
         {isRunning ? (
           <iframe
             key={`${targetBuildId}-${reloadNonce}`}
             src={`${previewUrl}?t=${reloadNonce}`}
             title="Live Workspace Preview"
             style={{ width: vpWidth }}
-            className="h-full rounded border border-[var(--bm-border)] bg-white"
+            className="h-full rounded-lg border border-[var(--bm-border)] bg-white shadow-sm"
           />
         ) : (
-          <div className="max-w-md rounded border border-[var(--bm-border)] bg-[var(--bm-panel)] p-5 text-center space-y-2">
-            <div className="font-medium text-[var(--bm-text)]">
+          <div className="max-w-md rounded-xl border border-[var(--bm-border)] bg-[var(--bm-panel)] p-6 text-center space-y-2.5">
+            <div className="text-[15.5px] font-semibold text-[var(--bm-text-bright)]">
               Live Preview Server Not Running
             </div>
-            <p className="text-[11.5px] text-[var(--bm-text-secondary)]">
+            <p className="text-[13.5px] leading-relaxed text-[var(--bm-text-secondary)]">
               Start the isolated runtime server to inspect the real running application. BriefMind
               never displays static mock previews in place of a live process.
             </p>
             {status?.error && (
-              <p className="font-mono text-[11px] text-amber-400">{status.error}</p>
+              <p className="font-mono text-[12.5px] text-amber-400">{status.error}</p>
             )}
           </div>
         )}
