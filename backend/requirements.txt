@@ -8,6 +8,7 @@ google-genai>=1.0.0
 openai>=1.50.0
 langchain-google-genai>=2.1.0
 langchain-openai>=0.3.0
+langchain-groq>=1.0,<2
 langchain-mcp-adapters>=0.1.10
 langgraph>=0.6.7
 langsmith>=0.1.100
@@ -18,6 +19,7 @@ bcrypt>=4.2.0
 sse-starlette>=2.1.0
 # Production / Docker infrastructure dependencies
 psycopg[binary]>=3.2.0
+psycopg-pool>=3.2,<4
 celery>=5.4.0
 redis>=5.2.0
 weasyprint>=63.0
