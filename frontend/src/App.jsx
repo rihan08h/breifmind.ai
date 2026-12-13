@@ -17,17 +17,17 @@ class WorkbenchErrorBoundary extends Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex h-screen w-screen flex-col items-center justify-center bg-[#181818] p-6 text-[#e8eaed]">
-          <div className="max-w-md rounded-lg border border-[#3c3c3c] bg-[#222326] p-5 text-center space-y-3">
-            <div className="text-sm font-semibold">BriefMind recovered from a UI error</div>
-            <p className="font-mono text-xs text-rose-300">{this.state.errorMessage}</p>
+        <div className="flex h-screen w-screen flex-col items-center justify-center bg-[#131417] p-6 text-[#f2f4f8]">
+          <div className="max-w-md rounded-xl border border-[#373c4a] bg-[#22252e] p-6 text-center space-y-3.5 shadow-2xl">
+            <div className="text-[16px] font-semibold">BriefMind recovered from a UI error</div>
+            <p className="font-mono text-[13px] text-rose-300">{this.state.errorMessage}</p>
             <button
               type="button"
               onClick={() => {
                 this.setState({ hasError: false, errorMessage: '' });
                 window.location.reload();
               }}
-              className="rounded bg-[#4f8ff7] px-3.5 py-1.5 text-xs font-medium text-white hover:opacity-90"
+              className="rounded-lg bg-[#5b93ff] px-4 py-2 text-[13.5px] font-medium text-white hover:bg-[#73a4ff]"
             >
               Reload Workbench
             </button>
