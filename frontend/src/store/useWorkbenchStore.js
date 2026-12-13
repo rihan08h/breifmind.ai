@@ -25,9 +25,12 @@ export const useWorkbenchStore = create(
       explorerVisible: true,
       agentPanelVisible: true,
       terminalVisible: true,
-      sidebarWidth: 260,
-      agentPanelWidth: 380,
-      terminalHeight: 230,
+      sidebarWidth: 280,
+      agentPanelWidth: 430,
+      terminalHeight: 245,
+      editorFontSize: 14,
+      agentMode: 'planning', // 'planning' | 'fast'
+      selectedModel: 'auto', // 'auto' | verified model id
       activeBottomTab: 'terminal', // 'terminal' | 'output' | 'problems' | 'mcp'
       splitPreviewOpen: false,
       developerMode: false,
@@ -61,11 +64,15 @@ export const useWorkbenchStore = create(
       setTheme: (theme) => set({ theme }),
       toggleTheme: () =>
         set((s) => ({ theme: s.theme === 'dark' ? 'light' : 'dark' })),
-      setSidebarWidth: (w) => set({ sidebarWidth: Math.max(200, Math.min(460, w)) }),
+      setEditorFontSize: (size) =>
+        set({ editorFontSize: Math.max(12, Math.min(20, Number(size) || 14)) }),
+      setAgentMode: (agentMode) => set({ agentMode }),
+      setSelectedModel: (selectedModel) => set({ selectedModel: selectedModel || 'auto' }),
+      setSidebarWidth: (w) => set({ sidebarWidth: Math.max(220, Math.min(480, w)) }),
       setAgentPanelWidth: (w) =>
-        set({ agentPanelWidth: Math.max(300, Math.min(560, w)) }),
+        set({ agentPanelWidth: Math.max(340, Math.min(640, w)) }),
       setTerminalHeight: (h) =>
-        set({ terminalHeight: Math.max(140, Math.min(520, h)) }),
+        set({ terminalHeight: Math.max(150, Math.min(540, h)) }),
       setActiveBottomTab: (tab) => set({ activeBottomTab: tab, terminalVisible: true }),
       toggleExplorer: () => set((s) => ({ explorerVisible: !s.explorerVisible })),
       toggleAgentPanel: () => set((s) => ({ agentPanelVisible: !s.agentPanelVisible })),
@@ -249,13 +256,10 @@ export const useWorkbenchStore = create(
       },
 
       loadBuild: async (buildId, expectedProjectId = null) => {
-        const record = await fetchAgentBuildById(buildId);
-        let runtime = null;
-        try {
-          runtime = await fetchBuildProcessStatusRemote(buildId);
-        } catch {
-          runtime = null;
-        }
+        const [record, runtime] = await Promise.all([
+          fetchAgentBuildById(buildId),
+          fetchBuildProcessStatusRemote(buildId).catch(() => null),
+        ]);
         if (
           expectedProjectId &&
           useAppStore.getState().activeProjectId !== expectedProjectId
@@ -338,7 +342,21 @@ export const useWorkbenchStore = create(
     }),
     {
       name: 'briefmind-ide-layout-v1',
+      version: 2,
       storage: createJSONStorage(() => localStorage),
+      migrate: (persistedState, version) => {
+        if (!persistedState || version < 2) {
+          return {
+            ...persistedState,
+            sidebarWidth: Math.max(280, persistedState?.sidebarWidth || 280),
+            agentPanelWidth: Math.max(430, persistedState?.agentPanelWidth || 430),
+            terminalHeight: Math.max(245, persistedState?.terminalHeight || 245),
+            editorFontSize: persistedState?.editorFontSize || 14,
+            agentMode: persistedState?.agentMode || 'planning',
+          };
+        }
+        return persistedState;
+      },
       partialize: (s) => ({
         theme: s.theme,
         activeSidebar: s.activeSidebar,
@@ -348,6 +366,9 @@ export const useWorkbenchStore = create(
         sidebarWidth: s.sidebarWidth,
         agentPanelWidth: s.agentPanelWidth,
         terminalHeight: s.terminalHeight,
+        editorFontSize: s.editorFontSize,
+        agentMode: s.agentMode,
+        selectedModel: s.selectedModel,
         developerMode: s.developerMode,
       }),
     }
