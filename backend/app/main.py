@@ -11,6 +11,7 @@ import re
 import shlex
 import sqlite3
 import threading
+from time import perf_counter
 from collections.abc import Awaitable, Callable
 from typing import Any, List, Optional
 from urllib.parse import quote, unquote, urlsplit
@@ -64,6 +65,7 @@ from .tasks_and_artifacts import (
     save_artifact,
     update_agent_task_status,
 )
+from . import starters
 from .ai_interface import (
     AIServiceError,
     BRIEF_SECTIONS,
@@ -79,7 +81,10 @@ from .coding_agent import (
     delete_project_workspace,
     new_project_id,
 )
-from .database import get_connection, init_db
+from .database import get_connection, init_db, release_read
+from .file_events import subscribe
+from .latency import TimingMiddleware
+from .quick_page import page_request, generate_page
 from .gemini_client import get_ai_runtime_status
 from .knowledge_store import search_projects_knowledge
 from .system_info import (
@@ -166,7 +171,7 @@ raw_origins = os.getenv(
     'CORS_ORIGINS',
     'http://localhost:5173,http://127.0.0.1:5173',
 )
-allow_origins = [o.strip() for o in raw_origins.split(',') if o.strip()]
+allow_origins = [o.strip().rstrip('/') for o in raw_origins.split(',') if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
@@ -174,8 +179,9 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=['*'],
     allow_headers=['*'],
-    expose_headers=['X-BriefMind-Model'],
+    expose_headers=['X-BriefMind-Model', 'X-BriefMind-Fallback', 'X-Request-ID', 'Server-Timing'],
 )
+app.add_middleware(TimingMiddleware)
 app.include_router(auth_router)
 
 
@@ -204,6 +210,28 @@ def get_db():
 
 
 @app.on_event('startup')
+async def warm_groq_catalogue():
+    if os.getenv('GROQ_API_KEY', '').strip():
+        from LLM import get_router
+        app.state.groq_warmup = asyncio.create_task(
+            asyncio.to_thread(get_router().registry.eligible_models, allowed={'groq'})
+        )
+
+
+@app.on_event('shutdown')
+async def close_shared_resources():
+    from .database import close_pool
+    from LLM.resources import shutdown
+
+    warmup = getattr(app.state, 'groq_warmup', None)
+    if warmup is not None:
+        await asyncio.gather(warmup, return_exceptions=True)
+        app.state.groq_warmup = None
+    close_pool()
+    shutdown()
+
+
+@app.on_event('startup')
 def recover_interrupted_builds():
     validate_security_configuration()
     init_db()
@@ -224,9 +252,15 @@ def _raise_ai_http_error(exc: AIServiceError):
     raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
-def _set_ai_model_header(response: Optional[Response], model_used: str) -> None:
+def _set_ai_model_header(
+    response: Optional[Response],
+    model_used: str,
+    fallback_from: str = '',
+) -> None:
     if response is not None and model_used:
         response.headers['X-BriefMind-Model'] = model_used
+    if response is not None and fallback_from:
+        response.headers['X-BriefMind-Fallback'] = fallback_from
 
 
 def _agent_inference_task(payload: CodeAgentRequest) -> str:
@@ -428,10 +462,16 @@ def _persist_agent_build(
 
 @app.get('/api/health')
 def health_check():
+    # The router reads cached catalogue data only. Keep the health snapshot
+    # current after warmup, credential rotation or an inference rejection.
+    try:
+        cached_ai = get_ai_runtime_status()
+    except Exception:
+        cached_ai = {'status': 'initializing'}
     return {
         'status': 'ok',
         'service': 'briefmind-backend',
-        'ai': get_ai_runtime_status(),
+        'ai': cached_ai,
         'mcp_servers': list(mcp_server_registry().keys()),
     }
 
@@ -794,13 +834,16 @@ async def api_agent_chat(
             raise HTTPException(status_code=404, detail='Linked BriefMind project not found')
 
     try:
-        result = await answer_with_agent_async(
-            message=payload.message,
-            project_id=payload.project_id,
-            history=[message.model_dump() for message in payload.history],
-            linked_project_id=effective_linked_id,
-            task=_agent_inference_task(payload),
-        )
+        agent_kwargs: dict[str, Any] = {
+            'message': payload.message,
+            'project_id': payload.project_id,
+            'history': [message.model_dump() for message in payload.history],
+            'linked_project_id': effective_linked_id,
+            'task': _agent_inference_task(payload),
+        }
+        if payload.preferred_model and payload.preferred_model.strip().lower() != 'auto':
+            agent_kwargs['preferred_model'] = payload.preferred_model.strip()
+        result = await answer_with_agent_async(**agent_kwargs)
     except CodeAgentError as exc:
         _raise_code_agent_http_error(exc)
 
@@ -916,17 +959,21 @@ async def api_build_preview_proxy(build_id: str, request: Request, subpath: str 
         )
     query = f'?{request.url.query}' if request.url.query else ''
     target_url = f'{target}/{subpath}{query}'
+    proxy_headers = dict(supervisor.get_preview_headers(build_id))
+    accept_header = request.headers.get('accept')
+    if accept_header:
+        proxy_headers['accept'] = accept_header
     try:
         async with httpx.AsyncClient(follow_redirects=False, timeout=15.0) as client:
             upstream = await client.request(
                 request.method,
                 target_url,
-                headers=supervisor.get_preview_headers(build_id),
+                headers=proxy_headers,
             )
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f'Preview proxy error: {exc}') from exc
 
-    excluded = {'content-encoding', 'transfer-encoding', 'connection', 'x-frame-options'}
+    excluded = {'content-encoding', 'content-length', 'transfer-encoding', 'connection', 'x-frame-options'}
     headers = {
         k: v for k, v in upstream.headers.items() if k.lower() not in excluded
     }
@@ -1076,16 +1123,22 @@ def _file_updates(build_id, known):
         versions = {}
         updates = []
         for row in rows:
-            path, stamp = row['file_path'], row['updated_at']
-            if not AgentWorkspace.visible_file(PurePosixPath(path)):
-                continue
-            versions[path] = stamp
-            if known.get(path) == stamp:
-                continue
-            stored = db.execute(
-                'SELECT content_base64, updated_at FROM workspace_files WHERE build_id = ? AND file_path = ?',
-                (build_id, path),
-            ).fetchone()
+            path = row['file_path']
+            if AgentWorkspace.visible_file(PurePosixPath(path)):
+                versions[path] = row['updated_at']
+        changed = [path for path, stamp in versions.items() if known.get(path) != stamp]
+        contents = {}
+        for start in range(0, len(changed), 200):
+            paths = changed[start:start + 200]
+            placeholders = ','.join('?' for _ in paths)
+            records = db.execute(
+                'SELECT file_path, content_base64, updated_at FROM workspace_files '
+                f'WHERE build_id = ? AND file_path IN ({placeholders})',
+                (build_id, *paths),
+            ).fetchall()
+            contents.update((record['file_path'], record) for record in records)
+        for path in changed:
+            stored = contents.get(path)
             if stored is None:
                 del versions[path]
                 continue
@@ -1106,16 +1159,21 @@ async def api_file_updates(build_id: str, request: Request):
         known = {}
         first = True
         ticks = 0
-        while not await request.is_disconnected():
-            versions, updates = await asyncio.to_thread(_file_updates, build_id, known)
-            if first or versions != known:
-                yield json.dumps({'files': list(versions), 'updates': updates}) + '\n'
-            elif ticks % 15 == 0:
-                yield '\n'
-            known = versions
-            first = False
-            ticks += 1
-            await asyncio.sleep(1)
+        with subscribe(build_id) as changed:
+            while not await request.is_disconnected():
+                changed.clear()
+                versions, updates = await asyncio.to_thread(_file_updates, build_id, known)
+                if first or versions != known:
+                    yield json.dumps({'files': list(versions), 'updates': updates}) + '\n'
+                elif ticks % 15 == 0:
+                    yield '\n'
+                known = versions
+                first = False
+                ticks += 1
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=1.0)
+                except TimeoutError:
+                    pass
 
     return StreamingResponse(events(), media_type='application/x-ndjson',
                              headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
@@ -1295,6 +1353,8 @@ class CreateEmptyProjectRequest(BaseModel):
 
 class DiscoverInProjectRequest(BaseModel):
     prompt: str
+    preferred_model: Optional[str] = None
+    agent_mode: Optional[str] = None
 
 
 @app.post('/api/projects/empty', response_model=ProjectRecord)
@@ -1370,14 +1430,17 @@ def api_discover_in_project(
     prompt = (payload.prompt or '').strip()
     if not prompt:
         raise HTTPException(status_code=400, detail='Prompt is required.')
+    release_read(db)
     try:
-        extracted = extract_initial_requirements(
-            prompt=prompt,
-            title=project.title,
-        )
+        extract_kwargs: dict[str, Any] = {'prompt': prompt, 'title': project.title}
+        if payload.preferred_model:
+            extract_kwargs['preferred_model'] = payload.preferred_model
+        if payload.agent_mode:
+            extract_kwargs['agent_mode'] = payload.agent_mode
+        extracted = extract_initial_requirements(**extract_kwargs)
     except AIServiceError as exc:
         _raise_ai_http_error(exc)
-    _set_ai_model_header(response, extracted.model_used)
+    _set_ai_model_header(response, extracted.model_used, getattr(extracted, 'fallback_from', ''))
 
     # Preserve the user's exact project name!
     project.original_prompt = prompt
@@ -1401,15 +1464,21 @@ def api_analyze_prompt(
     user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
 ):
     user = _normalize_user(user)
+    release_read(db)
     try:
-        extracted = extract_initial_requirements(
-            prompt=payload.prompt,
-            title=payload.title,
-            domain_hint=payload.domain_hint,
-        )
+        extract_kwargs: dict[str, Any] = {
+            'prompt': payload.prompt,
+            'title': payload.title,
+            'domain_hint': payload.domain_hint,
+        }
+        if payload.preferred_model:
+            extract_kwargs['preferred_model'] = payload.preferred_model
+        if payload.agent_mode:
+            extract_kwargs['agent_mode'] = payload.agent_mode
+        extracted = extract_initial_requirements(**extract_kwargs)
     except AIServiceError as exc:
         _raise_ai_http_error(exc)
-    _set_ai_model_header(response, extracted.model_used)
+    _set_ai_model_header(response, extracted.model_used, getattr(extracted, 'fallback_from', ''))
     now = _now_iso()
     project = ProjectRecord(
         id=f'proj-{uuid.uuid4().hex[:8]}',
@@ -1604,10 +1673,19 @@ class AutonomousBuildRequest(BaseModel):
     message: Optional[str] = None
     start_preview: bool = True
     idempotency_key: Optional[str] = None
+    preferred_model: Optional[str] = None
+    agent_mode: Optional[str] = None
+
+
+def _is_recursive_npm_install(script: Any) -> bool:
+    if not isinstance(script, str):
+        return False
+    normalized = ' '.join(script.strip().lower().split())
+    return bool(re.search(r'\bnpm\s+(?:i|install|ci)\b', normalized))
 
 
 def _ensure_runnable_package_json(build_id: str) -> None:
-    """If a static HTML/JS app has package.json without a 'dev' script, add a zero-dependency Node server script."""
+    """Sanitize recursive npm install hooks and ensure static HTML apps have a runnable dev script."""
     ws = AgentWorkspace(build_id, persist=True)
     pkg_path = ws.root / 'package.json'
     if not pkg_path.is_file():
@@ -1618,6 +1696,11 @@ def _ensure_runnable_package_json(build_id: str) -> None:
     scripts = pkg.setdefault('scripts', {})
     if not isinstance(scripts, dict):
         raise RuntimeError('Generated package.json scripts must contain a JSON object.')
+    changed = False
+    for hook in ('install', 'preinstall', 'postinstall'):
+        if hook in scripts and _is_recursive_npm_install(scripts.get(hook)):
+            del scripts[hook]
+            changed = True
     if (
         'dev' not in scripts
         and 'start' not in scripts
@@ -1631,8 +1714,10 @@ def _ensure_runnable_package_json(build_id: str) -> None:
             "s.writeHead(200,{'Content-Type':m[path.extname(f)]||'text/plain'});s.end(d);});})"
             ".listen(process.env.PORT||3000,()=>console.log('App running on http://localhost:'+(process.env.PORT||3000)));\""
         )
+        changed = True
+    if changed:
         pkg['scripts'] = scripts
-        pkg_path.write_text(json.dumps(pkg, indent=2), encoding='utf-8')
+        ws.write_file('package.json', json.dumps(pkg, indent=2))
 
 
 def _validate_generated_workspace(workspace: AgentWorkspace) -> list[str]:
@@ -1717,6 +1802,11 @@ def _validate_generated_workspace(workspace: AgentWorkspace) -> list[str]:
 
     scripts = package.get('scripts')
     if isinstance(scripts, dict):
+        for hook in ('install', 'preinstall', 'postinstall'):
+            if hook in scripts and _is_recursive_npm_install(scripts.get(hook)):
+                errors.append(
+                    f'package.json {hook} script recursively runs npm install.'
+                )
         for script_name in ('start', 'dev'):
             script = scripts.get(script_name)
             if not isinstance(script, str):
@@ -1743,6 +1833,36 @@ def _validate_generated_workspace(workspace: AgentWorkspace) -> list[str]:
                     )
                 break
 
+    # Validate Node/Express server files for fatal syntax/runtime issues (e.g. require('./db.sql') or missing views)
+    for js_path in sorted(path for path in files if path.lower().endswith(('.js', '.cjs', '.mjs'))):
+        source = workspace.root.joinpath(*PurePosixPath(js_path).parts)
+        try:
+            code = source.read_text(encoding='utf-8')
+        except (OSError, UnicodeDecodeError):
+            continue
+        for sql_match in re.finditer(r"""require\(\s*['"]([^'"]+\.sql)['"]\s*\)""", code):
+            errors.append(
+                f'{js_path} calls require("{sql_match.group(1)}"), which crashes Node.js; use fs.readFileSync instead.'
+            )
+        engine_match = re.search(
+            r"""app\.set\(\s*['"]view engine['"]\s*,\s*['"]([a-zA-Z0-9_-]+)['"]\s*\)""",
+            code,
+        )
+        if engine_match:
+            ext = engine_match.group(1).lower()
+            seen_views: set[str] = set()
+            for render_match in re.finditer(r"""res\.render\(\s*['"]([^'"]+)['"]""", code):
+                view_name = render_match.group(1).strip().lstrip('/')
+                if not view_name or view_name in seen_views:
+                    continue
+                seen_views.add(view_name)
+                expected = view_name if view_name.endswith(f'.{ext}') else f'{view_name}.{ext}'
+                candidates = {f'views/{expected}', expected}
+                if not any(c in files for c in candidates):
+                    errors.append(
+                        f'{js_path} renders missing {ext} view "views/{expected}".'
+                    )
+
     return errors
 
 
@@ -1767,13 +1887,18 @@ def _autonomous_build_prompt(project: ProjectRecord, user_message: Optional[str]
         f'Client clarification answers:\n'
         f'{json.dumps(clarifications, ensure_ascii=False)}\n\n'
         f'Additional build instructions: {(user_message or "").strip()}\n'
-        'Choose an appropriate architecture and technology stack for these requirements; '
-        'do not force a fixed template or file list. Implement every approved core workflow '
-        'and required screen, not just a package manifest or mock landing page. '
-        'You already have all approved requirements above — do NOT call get_project_context or get_brief_sections. '
-        'Publish each complete source file one by one with `write_project_file` as it is ready so the user can see live progress in the Explorer. '
-        'Confirm that the application entry point and any package-script entry points exist, and continue until the requested implementation '
-        'is complete. Never claim files or checks that were not completed.'
+        'ARCHITECTURE, CODE QUALITY & LIVE PREVIEW REQUIREMENTS:\n'
+        '- Build production-grade, clean, modular, visually polished, responsive UI and complete working state/logic — NEVER output stubbed buttons, placeholder alerts, or skeletal pages.\n'
+        '- Prefer a clean, fast-booting stack that starts in seconds inside an isolated Linux preview sandbox '
+        '(e.g., modern HTML5/CSS/JS with clean modular JS files + localStorage & rich seed data, Vite + React/JS, or lightweight pure-JS Express with JSON/in-memory storage + frontend UI).\n'
+        '- NEVER use native C++ npm packages such as `sqlite3`, `better-sqlite3`, or `bcrypt` (they fail or time out during sandbox npm install); '
+        'use localStorage, in-memory/JSON file storage, and Node built-in `crypto` or `bcryptjs` if hashing is needed.\n'
+        '- NEVER put `"install": "npm install"` in `package.json`, NEVER call `require()` on `.sql` files, and ALWAYS create every HTML asset or view template referenced by your code.\n'
+        '- If using a Node/Express server, ALWAYS bind to `process.env.PORT || 3000` on host `0.0.0.0` and ensure `GET /` returns HTTP 200 (or redirects to a working page).\n'
+        '- Keep the codebase well-organized and cohesive (typically 4-8 clean, complete files separating styles, data/state, and UI logic) implementing every approved end-to-end workflow and screen.\n'
+        '- You already have all approved requirements above — do NOT call `get_project_context` or `get_brief_sections`.\n'
+        '- Publish each complete source file individually with `write_project_file` as it is ready so the user sees live progress in the Explorer.\n'
+        '- Confirm that the application entry point and all referenced assets/views exist before finishing.'
     )
 
 
@@ -1783,14 +1908,19 @@ async def _generate_with_timeout_recovery(
     build_id: str,
     project_id: str,
     on_resume: Callable[[str, list[str]], Awaitable[dict[str, Any]]],
+    preferred_model: Optional[str] = None,
 ) -> tuple[dict[str, Any], bool]:
     try:
-        result = await answer_with_agent_async(
-            message=prompt,
-            project_id=build_id,
-            history=[],
-            linked_project_id=project_id,
-        )
+        call_kwargs: dict[str, Any] = {
+            'message': prompt,
+            'approved_context_supplied': True,
+            'project_id': build_id,
+            'history': [],
+            'linked_project_id': project_id,
+        }
+        if preferred_model and preferred_model.strip().lower() != 'auto':
+            call_kwargs['preferred_model'] = preferred_model.strip()
+        result = await answer_with_agent_async(**call_kwargs)
         return result, False
     except CodeAgentError as exc:
         workspace = AgentWorkspace(build_id, linked_project_id=project_id, persist=True)
@@ -1901,6 +2031,8 @@ def _spawn_autonomous_build_worker(
     start_preview: bool,
     artifact: dict[str, Any],
     plan_md: str,
+    preferred_model: Optional[str] = None,
+    agent_mode: Optional[str] = None,
 ) -> None:
     """Run autonomous build in a dedicated worker thread so sync DB/sandbox I/O never blocks HTTP polling."""
     def _runner() -> None:
@@ -1915,6 +2047,8 @@ def _spawn_autonomous_build_worker(
                         start_preview,
                         artifact,
                         plan_md,
+                        agent_mode=agent_mode,
+                        preferred_model=preferred_model,
                     ),
                     timeout=AUTONOMOUS_BUILD_TIMEOUT_SECONDS,
                 )
@@ -1955,6 +2089,62 @@ def _spawn_autonomous_build_worker(
     thread.start()
 
 
+async def _write_starter(spec, project, workspace, db, task_id):
+    sources = starters.files(spec, project.id)
+    if workspace.list_files():
+        raise RuntimeError('Workspace changed during starter preparation.')
+    for name, content in sources.items():
+        if is_task_cancelled(db, task_id):
+            return None
+        wrote = await asyncio.to_thread(workspace.write_file, name, content)
+        if 'error' in wrote:
+            raise RuntimeError(wrote['error'])
+    return {
+        'build_id': workspace.project_id, 'project_id': workspace.project_id,
+        'linked_project_id': project.id, 'files': list(sources),
+        'answer': 'Created ' + spec[1] + ' from the approved starter.',
+        'model_used': 'local:starter-' + spec[0], 'tool_trace': [],
+    }
+
+
+async def _quick_page_result(project, instruction, workspace, db, task_id, preferred_model=None):
+    text = page_request(project, instruction)
+    if not text or os.getenv('BRIEFMIND_QUICK_PAGE', '1') == '0':
+        return None
+    from LLM import ProviderError
+    try:
+        response = await asyncio.to_thread(generate_page, text, preferred_model)
+        html = response.parsed.html
+        parser = _HTMLLocalAssetParser()
+        parser.feed(html)
+        parser.close()
+        if any(not ref.startswith('data:') for ref in parser.references):
+            return None
+        if re.search(r'calculator|stopwatch|timer', text, re.I) and '<script' not in html.lower():
+            return None
+    except (ProviderError, ValueError, AssertionError):
+        logger.info('Single-page generation unavailable. Continuing with coding tools.')
+        return None
+    if is_task_cancelled(db, task_id) or workspace.list_files():
+        return None
+    wrote = await asyncio.to_thread(workspace.write_file, 'index.html', html)
+    if 'error' in wrote:
+        raise RuntimeError(wrote['error'])
+    return {
+        'build_id': workspace.project_id, 'project_id': workspace.project_id,
+        'linked_project_id': project.id, 'files': ['index.html'],
+        'answer': 'Generated index.html.', 'tool_trace': [],
+        'model_used': f'{response.provider}:{response.model}',
+        'fallback_from': (getattr(response, 'raw_meta', None) or {}).get('fallback_from', ''),
+    }
+
+
+def _model_provider(model):
+    if ':' in model:
+        return model.split(':', 1)[0]
+    return 'nvidia' if '/' in model else ('gemini' if 'gemini' in model else '')
+
+
 async def _run_autonomous_build_task(
     project_id: str,
     task_id: str,
@@ -1963,7 +2153,12 @@ async def _run_autonomous_build_task(
     start_preview: bool,
     artifact: dict[str, Any],
     plan_md: str,
+    preferred_model: Optional[str] = None,
+    agent_mode: Optional[str] = None,
 ) -> None:
+    worker_started = perf_counter()
+    brief_job = first_file_watcher = None
+    spec = None
     db = get_connection()
     try:
         if is_task_cancelled(db, task_id):
@@ -2015,25 +2210,32 @@ async def _run_autonomous_build_task(
                 'valid files. Add or correct only what is needed, then verify the runnable '
                 'entry point and finish.'
             )
-            return await answer_with_agent_async(
-                message=continuation,
-                project_id=target_build_id,
-                history=[
-                    {'role': 'user', 'content': prompt},
-                    {
-                        'role': 'assistant',
-                        'content': (
-                            'The prior generation attempt did not finish. Its workspace changes '
-                            'were persisted and must be continued, not discarded.'
-                        ),
-                    },
-                ],
-                linked_project_id=project.id,
-            )
+            resume_kwargs: dict[str, Any] = {
+                'message': continuation,
+                'project_id': target_build_id,
+                'history': [],  # continuation already contains the full approved prompt
+                'approved_context_supplied': True,
+                'linked_project_id': project.id,
+            }
+            if preferred_model and preferred_model.strip().lower() != 'auto':
+                resume_kwargs['preferred_model'] = preferred_model.strip()
+            return await answer_with_agent_async(**resume_kwargs)
 
+        release_read(db)
+        generation_started = perf_counter()
+        first_file_at: Optional[float] = None
+
+        async def _watch_first_file(bid: str) -> None:
+            nonlocal first_file_at
+            from . import file_events
+            with file_events.subscribe(bid) as event:
+                await event.wait()
+                if first_file_at is None:
+                    first_file_at = perf_counter()
+
+        first_file_watcher = asyncio.create_task(_watch_first_file(target_build_id))
         pre_workspace = AgentWorkspace(
             target_build_id,
-            linked_project_id=project_id,
             persist=True,
         )
         existing_pre_files = pre_workspace.list_files()
@@ -2041,10 +2243,26 @@ async def _run_autonomous_build_task(
             _validate_generated_workspace(pre_workspace) if existing_pre_files else ['empty']
         )
 
-        # Safe continuation: if the workspace already contains a complete, valid generated app
-        # (e.g., recovered after a post-generation error) and no new edit prompt was supplied,
-        # preserve all existing files and proceed directly to workspace sync, E2B startup & health verification.
+        # Check if the previous execution task for this project failed during preview startup;
+        # if so, never blindly reuse the broken workspace without repairing it first.
+        prior_preview_error: Optional[str] = None
         if existing_pre_files and not pre_validation_errors and not (user_message or '').strip():
+            for prior in list_agent_tasks(db, project_id=project_id):
+                if prior.get('id') == task_id or prior.get('mode') != 'execution':
+                    continue
+                if prior.get('status') == 'FAILED' and 'preview' in (prior.get('error') or '').lower():
+                    prior_preview_error = prior.get('error')
+                break
+
+        # Safe continuation: if the workspace already contains a complete, valid generated app
+        # (e.g., recovered after a non-preview error) and no new edit prompt was supplied,
+        # preserve all existing files and proceed directly to workspace sync, E2B startup & health verification.
+        if (
+            existing_pre_files
+            and not pre_validation_errors
+            and not prior_preview_error
+            and not (user_message or '').strip()
+        ):
             update_agent_task_status(
                 db,
                 task_id,
@@ -2067,24 +2285,54 @@ async def _run_autonomous_build_task(
             }
             generation_resumed = True
         elif existing_pre_files and not (user_message or '').strip():
+            repair_reason = prior_preview_error or '; '.join(pre_validation_errors)
             result = await resume_generation(
-                '; '.join(pre_validation_errors),
+                repair_reason,
                 existing_pre_files,
             )
             generation_resumed = True
         else:
-            result, generation_resumed = await _generate_with_timeout_recovery(
-                prompt=prompt,
-                build_id=target_build_id,
-                project_id=project.id,
-                on_resume=resume_generation,
-            )
+            quick = None
+            if not existing_pre_files:
+                spec = starters.eligible(project, user_message, agent_mode, preferred_model)
+            if spec:
+                quick = await _write_starter(spec, project, pre_workspace, db, task_id)
+            elif not existing_pre_files:
+                quick = await _quick_page_result(
+                    project,
+                    user_message,
+                    pre_workspace,
+                    db,
+                    task_id,
+                    preferred_model=preferred_model,
+                )
+            if is_task_cancelled(db, task_id):
+                return
+            if quick is not None:
+                result, generation_resumed = quick, False
+            else:
+                # The brief consumes only approved facts. Never share the worker DB connection.
+                if (agent_mode == 'fast' and len(project.sections) < 12
+                        and os.getenv('BRIEFMIND_PARALLEL_BRIEF', '1') != '0'):
+                    brief_input = project.model_dump()
+                    brief_job = asyncio.create_task(asyncio.to_thread(
+                        compile_12_section_brief, project.model_copy(deep=True)))
+                result, generation_resumed = await _generate_with_timeout_recovery(
+                    prompt=prompt,
+                    build_id=target_build_id,
+                    project_id=project.id,
+                    on_resume=resume_generation,
+                    preferred_model=preferred_model,
+                )
+        if first_file_watcher is not None and not first_file_watcher.done():
+            first_file_watcher.cancel()
         if is_task_cancelled(db, task_id):
             return
 
         resolved_build_id = result['build_id']
         model_used = result.get('model_used') or ''
-        provider_used = 'nvidia' if '/' in model_used else ('gemini' if 'gemini' in model_used else '')
+        fallback_from = result.get('fallback_from') or ''
+        provider_used = _model_provider(model_used)
         generated_files = result.get('files') or []
         if not generated_files:
             raise RuntimeError('Code generation completed without producing workspace files.')
@@ -2099,7 +2347,7 @@ async def _run_autonomous_build_task(
             generation_resumed = True
             resolved_build_id = result['build_id']
             model_used = result.get('model_used') or model_used
-            provider_used = 'nvidia' if '/' in model_used else ('gemini' if 'gemini' in model_used else '')
+            provider_used = _model_provider(model_used)
             generated_files = result.get('files') or []
             workspace = AgentWorkspace(resolved_build_id, persist=True)
             completeness_errors = _validate_generated_workspace(workspace)
@@ -2108,6 +2356,7 @@ async def _run_autonomous_build_task(
                 'Generated application is incomplete: ' + '; '.join(completeness_errors[:4])
             )
 
+        validated_at = perf_counter()
         update_agent_task_status(
             db,
             task_id,
@@ -2144,6 +2393,7 @@ async def _run_autonomous_build_task(
         project = get_project(db, project_id)
         if project is None:
             raise RuntimeError('Project was deleted during generation.')
+        brief_started = perf_counter()
         if len(project.sections) < 12:
             update_agent_task_status(
                 db,
@@ -2158,7 +2408,12 @@ async def _run_autonomous_build_task(
                 build_id=resolved_build_id,
             )
             try:
-                project.sections = await asyncio.to_thread(compile_12_section_brief, project)
+                if spec and starters.eligible(project, user_message, agent_mode, preferred_model) == spec:
+                    project.sections = starters.brief(spec, BRIEF_SECTIONS)
+                elif brief_job is not None and brief_input == project.model_dump():
+                    project.sections = await brief_job
+                else:
+                    project.sections = await asyncio.to_thread(compile_12_section_brief, project)
                 project.stage = 'COMPILED'
                 project.clarity_score = compute_clarity_score(project)
                 project.updated_at = _now_iso()
@@ -2187,18 +2442,22 @@ async def _run_autonomous_build_task(
                 'detail': 'Using existing 12-section engineering brief.',
             })
 
+        brief_finished = perf_counter()
         _ensure_runnable_package_json(resolved_build_id)
         try:
             ws = AgentWorkspace(resolved_build_id, persist=True)
             ws.write_file('docs/ENGINEERING_BRIEF.md', render_brief_markdown(project))
             ws.write_file('docs/IMPLEMENTATION_PLAN.md', plan_md)
+            from .sandbox_runtime import sync_workspace_to_active_e2b_terminals
+
+            sync_workspace_to_active_e2b_terminals(resolved_build_id, ws.root)
         except Exception:
             logger.exception('Could not write build documentation for task %s', task_id)
         build_record = _persist_agent_build(
             db,
             build_id=resolved_build_id,
             linked_project_id=project.id,
-            user_message=prompt,
+            user_message=(user_message or project.original_prompt or project.title),
             result=result,
             fallback_title=f'{project.title} — Workspace',
         )
@@ -2215,55 +2474,121 @@ async def _run_autonomous_build_task(
             return
 
         runtime_status: Optional[dict[str, Any]] = None
+        preview_started = perf_counter()
         if start_preview:
-            update_agent_task_status(
-                db,
-                task_id,
-                status='TESTING',
-                stage_code='starting_app',
-                stage_label='Starting isolated runtime',
-                message='Installing dependencies & starting live preview server...',
-                model_used=model_used,
-                provider=provider_used,
-                file_count=len(build_record.files),
-                build_id=resolved_build_id,
-            )
-            try:
-                runtime_status = await asyncio.to_thread(supervisor.restart, resolved_build_id)
+            for preview_attempt in range(2):
                 update_agent_task_status(
                     db,
                     task_id,
                     status='TESTING',
-                    stage_code='verifying_preview',
-                    stage_label='Verifying preview health',
-                    message='Verifying HTTP preview health...',
+                    stage_code='starting_app',
+                    stage_label='Starting isolated runtime',
+                    message=(
+                        'Installing dependencies & starting live preview server...'
+                        if preview_attempt == 0
+                        else 'Re-starting isolated preview server after automatic repair...'
+                    ),
                     model_used=model_used,
                     provider=provider_used,
                     file_count=len(build_record.files),
                     build_id=resolved_build_id,
                 )
-                if not (
-                    runtime_status.get('running')
-                    and runtime_status.get('workspace_synced')
-                    and runtime_status.get('preview_healthy')
-                    and 200 <= (runtime_status.get('preview_health_status') or 0) < 400
-                ):
-                    raise RuntimeError('The preview did not pass HTTP health verification.')
-                steps.append({
-                    'stage': 'preview',
-                    'status': 'done',
-                    'detail': f"Live preview returned HTTP {runtime_status['preview_health_status']}.",
-                })
-            except Exception as exc:
-                raise RuntimeError(f'Application preview verification failed: {exc}') from exc
+                try:
+                    runtime_status = await asyncio.to_thread(supervisor.restart, resolved_build_id)
+                    update_agent_task_status(
+                        db,
+                        task_id,
+                        status='TESTING',
+                        stage_code='verifying_preview',
+                        stage_label='Verifying preview health',
+                        message='Verifying HTTP preview health...',
+                        model_used=model_used,
+                        provider=provider_used,
+                        file_count=len(build_record.files),
+                        build_id=resolved_build_id,
+                    )
+                    if not (
+                        runtime_status.get('running')
+                        and runtime_status.get('workspace_synced')
+                        and runtime_status.get('preview_healthy')
+                        and 200 <= (runtime_status.get('preview_health_status') or 0) < 400
+                    ):
+                        raise RuntimeError('The preview did not pass HTTP health verification.')
+                    steps.append({
+                        'stage': 'preview',
+                        'status': 'done',
+                        'detail': f"Live preview returned HTTP {runtime_status['preview_health_status']}.",
+                    })
+                    break
+                except Exception as exc:
+                    if preview_attempt == 0 and not is_task_cancelled(db, task_id):
+                        repair_ws = AgentWorkspace(resolved_build_id, persist=True)
+                        repair_files = repair_ws.list_files()
+                        update_agent_task_status(
+                            db,
+                            task_id,
+                            status='REPAIRING',
+                            stage_code='repairing_preview',
+                            stage_label='Repairing preview startup issue',
+                            message=f'Preview check failed ({str(exc)[:180]}); asking agent to fix startup issue...',
+                            model_used=model_used,
+                            provider=provider_used,
+                            file_count=len(repair_files),
+                            build_id=resolved_build_id,
+                        )
+                        try:
+                            repaired = await resume_generation(
+                                f'Live preview startup failed: {exc}. Fix the application entry point, '
+                                'dependencies (avoid native C++ packages like sqlite3/bcrypt), port binding '
+                                '(listen on process.env.PORT || 3000 on 0.0.0.0), or missing views/assets so the app serves HTTP 200 on "/".',
+                                repair_files,
+                            )
+                        except Exception:
+                            raise RuntimeError(f'Application preview verification failed: {exc}') from exc
+                        if is_task_cancelled(db, task_id):
+                            return
+                        resolved_build_id = repaired['build_id']
+                        model_used = repaired.get('model_used') or model_used
+                        provider_used = _model_provider(model_used)
+                        generated_files = repaired.get('files') or generated_files
+                        _ensure_runnable_package_json(resolved_build_id)
+                        repaired_ws = AgentWorkspace(resolved_build_id, persist=True)
+                        repaired_ws.sync_to_database(replace=True)
+                        build_record = _persist_agent_build(
+                            db,
+                            build_id=resolved_build_id,
+                            linked_project_id=project.id,
+                            user_message=(user_message or project.original_prompt or project.title),
+                            result=repaired,
+                            fallback_title=f'{project.title} — Workspace',
+                        )
+                        steps.append({
+                            'stage': 'repair',
+                            'status': 'done',
+                            'detail': 'Automatically repaired preview startup issue and re-synced workspace.',
+                        })
+                        continue
+                    raise RuntimeError(f'Application preview verification failed: {exc}') from exc
 
         if is_task_cancelled(db, task_id):
             return
 
+        finished_at = perf_counter()
+        timings_ms: dict[str, Any] = {
+            'brief_wait': round((brief_finished - brief_started) * 1000),
+            'preview_and_repair': round((finished_at - preview_started) * 1000) if start_preview else 0,
+            'worker_total': round((finished_at - worker_started) * 1000),
+            'generation_and_validation': round((validated_at - generation_started) * 1000),
+            'sync_and_preview': round((finished_at - validated_at) * 1000),
+        }
+        if first_file_at is not None:
+            timings_ms['time_to_first_file'] = max(0, round((first_file_at - generation_started) * 1000))
         task_result = {
+            'timings_ms': timings_ms,
             'project': project.model_dump(),
             'build': {'id': build_record.id, 'files': build_record.files, 'model_used': model_used},
             'model_used': model_used,
+            'fallback_from': fallback_from,
             'provider': provider_used,
             'workspace_sync': {
                 'complete': True,
@@ -2317,6 +2642,11 @@ async def _run_autonomous_build_task(
                 ),
             )
     finally:
+        for pending in (brief_job, first_file_watcher):
+            if pending is not None:
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
         db.close()
 
 
@@ -2460,6 +2790,8 @@ async def api_autonomous_build(
         payload.start_preview,
         artifact,
         plan_md,
+        agent_mode=payload.agent_mode,
+        preferred_model=payload.preferred_model,
     )
     return {
         'task_id': task['id'],
@@ -2493,6 +2825,7 @@ def api_answer_question(
     payload: AnswerQuestionRequest,
     response: Response = None,
     save_only: bool = False,
+    save_first: bool = False,
     db: sqlite3.Connection = Depends(get_db),
 ):
     project = get_project(db, project_id)
@@ -2518,11 +2851,20 @@ def api_answer_question(
     if target_q.selected_option and target_q.selected_option != answer:
         raise HTTPException(status_code=409, detail='The saved answer changed. Refresh and retry.')
 
+    if save_first and not target_q.selected_option:
+        target_q.selected_option = answer
+        _save_answer_revision(db, project)
+    release_read(db)
     try:
-        result = process_interview_answer(project, target_q, payload.answer)
+        answer_kwargs: dict[str, Any] = {}
+        if getattr(payload, 'preferred_model', None):
+            answer_kwargs['preferred_model'] = payload.preferred_model
+        if getattr(payload, 'agent_mode', None):
+            answer_kwargs['agent_mode'] = payload.agent_mode
+        result = process_interview_answer(project, target_q, payload.answer, **answer_kwargs)
     except AIServiceError as exc:
         _raise_ai_http_error(exc)
-    _set_ai_model_header(response, result.model_used)
+    _set_ai_model_header(response, result.model_used, getattr(result, 'fallback_from', ''))
 
     target_q.answered = True
     target_q.selected_option = payload.answer.strip()
