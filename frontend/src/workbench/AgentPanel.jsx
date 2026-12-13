@@ -526,7 +526,7 @@ export default function AgentPanel({ onSwitchProject }) {
         setBuildState('failed');
         throw new Error('The build completed without returning its result.');
       }
-      if (!res.workspace_sync?.complete || !res.application_ready) {
+      if (!res.workspace_sync?.complete || (!res.application_ready && !res.browser_preview)) {
         setBuildState('completed');
         throw new Error('The build did not complete workspace and preview verification.');
       }
@@ -566,8 +566,8 @@ export default function AgentPanel({ onSwitchProject }) {
         if (res.runtime) {
           wb.setRuntimeStatus(res.runtime);
         }
-        if (res.runtime?.running) wb.openPreview(resolvedBuildId);
-        if (!res.runtime?.running && res.build?.files?.length > 0) {
+        if (res.browser_preview || res.runtime?.running) wb.openPreview(resolvedBuildId);
+        if (!res.browser_preview && !res.runtime?.running && res.build?.files?.length > 0) {
           const entry =
             res.build.files.find((f) => f.endsWith('index.html')) ||
             res.build.files.find((f) => !f.startsWith('docs/')) ||

@@ -33,8 +33,11 @@ export default function PreviewView({ buildId }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  const [grant, setGrant] = useState(null);
+  const grantKey = targetBuildId + ':' + reloadNonce;
+  const doc = grant?.key === grantKey ? grant.doc : null;
   const status = wb.runtimeStatus;
-  const isRunning = Boolean(status?.running);
+  const isRunning = !doc && Boolean(status?.running && (!status.build_id || status.build_id === targetBuildId));
   const previewUrl = targetBuildId ? getBuildPreviewUrl(targetBuildId) : '';
 
   useEffect(() => {
@@ -49,11 +52,15 @@ export default function PreviewView({ buildId }) {
     let active = true;
     const refreshPreviewAccess = () => {
       issueBuildPreviewAccessRemote(targetBuildId)
-        .then(() => {
-          if (active) setError('');
+        .then((access) => {
+          if (!active) return;
+          setGrant({ key: grantKey, doc: access?.browser_document });
+          setError('');
         })
         .catch((err) => {
-          if (active) setError(err?.response?.data?.detail || err.message);
+          if (!active) return;
+          setGrant(null);
+          setError(err?.response?.data?.detail || err.message);
         });
     };
     refreshPreviewAccess();
@@ -62,7 +69,7 @@ export default function PreviewView({ buildId }) {
       active = false;
       window.clearInterval(interval);
     };
-  }, [targetBuildId]);
+  }, [targetBuildId, grantKey]);
 
   const handleStart = async () => {
     if (!targetBuildId || busy) return;
@@ -101,7 +108,7 @@ export default function PreviewView({ buildId }) {
       {/* Browser Bar */}
       <div className="flex h-[44px] shrink-0 items-center justify-between gap-2.5 border-b border-[var(--bm-border)] bg-[var(--bm-panel)] px-3">
         <div className="flex items-center gap-1.5">
-          {!isRunning ? (
+          {doc ? <span>Browser preview</span> : !isRunning ? (
             <button
               type="button"
               disabled={!targetBuildId || busy}
@@ -128,7 +135,7 @@ export default function PreviewView({ buildId }) {
           )}
           <button
             type="button"
-            disabled={!isRunning}
+            disabled={!isRunning && !doc}
             onClick={() => setReloadNonce((n) => n + 1)}
             title="Reload preview"
             className="rounded-[6px] p-1.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)] disabled:opacity-40"
@@ -141,7 +148,7 @@ export default function PreviewView({ buildId }) {
         <div className="flex min-w-0 flex-1 items-center gap-2 rounded-[8px] border border-[var(--bm-border-strong)] bg-[var(--bm-editor)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--bm-text-secondary)]">
           <Globe className="h-4 w-4 shrink-0 text-[var(--bm-text-muted)]" />
           <span className="truncate">
-            {isRunning ? previewUrl : 'Runtime stopped — no active preview server'}
+            {doc ? 'Isolated starter · temporary data' : isRunning ? previewUrl : 'Runtime stopped — no active preview server'}
           </span>
         </div>
 
@@ -184,7 +191,17 @@ export default function PreviewView({ buildId }) {
 
       {/* Frame or Honest Stopped State */}
       <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[var(--bm-bg)] p-3">
-        {isRunning ? (
+        {doc ? (
+          <iframe
+            key={grantKey}
+            sandbox="allow-scripts allow-forms"
+            referrerPolicy="no-referrer"
+            srcDoc={doc}
+            title="Isolated starter preview"
+            style={{ width: vpWidth }}
+            className="h-full rounded-lg border border-[var(--bm-border)] bg-white"
+          />
+        ) : isRunning ? (
           <iframe
             key={`${targetBuildId}-${reloadNonce}`}
             src={`${previewUrl}?t=${reloadNonce}`}
