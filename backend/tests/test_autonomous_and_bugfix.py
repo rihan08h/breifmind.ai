@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import Request, HTTPException
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -195,7 +195,7 @@ class TestAutonomousAndBugfix(unittest.TestCase):
             requirement.approved = True
         save_project(self.db, project)
 
-        background_tasks = BackgroundTasks()
+        background_tasks = self.enterContext(patch('app.main._spawn_autonomous_build_worker'))
         with patch(
             'app.main.analyze_project_intelligence',
             return_value={
@@ -209,19 +209,19 @@ class TestAutonomousAndBugfix(unittest.TestCase):
                 main.api_autonomous_build(
                     project.id,
                     main.AutonomousBuildRequest(build_id='build-async-test'),
-                    background_tasks,
-                    self.db,
+                    Request({'type': 'http', 'headers': []}),
+                    user=None, db=self.db,
                 )
             )
 
         self.assertEqual(response['status'], 'PLANNING')
-        self.assertEqual(len(background_tasks.tasks), 1)
+        self.assertEqual(background_tasks.call_count, 1)
         task = get_agent_task(self.db, response['task_id'])
         self.assertIsNotNone(task)
         assert task is not None
         self.assertEqual(task['status'], 'PLANNING')
 
-        duplicate_background_tasks = BackgroundTasks()
+        duplicate_background_tasks = self.enterContext(patch('app.main._spawn_autonomous_build_worker'))
         with patch(
             'app.main.analyze_project_intelligence',
             return_value={
@@ -235,14 +235,14 @@ class TestAutonomousAndBugfix(unittest.TestCase):
                 main.api_autonomous_build(
                     project.id,
                     main.AutonomousBuildRequest(build_id='build-async-test'),
-                    duplicate_background_tasks,
-                    self.db,
+                    Request({'type': 'http', 'headers': []}),
+                    user=None, db=self.db,
                 )
             )
 
         self.assertTrue(duplicate_response['reused'])
         self.assertEqual(duplicate_response['task_id'], response['task_id'])
-        self.assertEqual(len(duplicate_background_tasks.tasks), 0)
+        self.assertEqual(duplicate_background_tasks.call_count, 0)
 
     def test_autonomous_build_blocks_a_different_project_while_one_is_active(self) -> None:
         running_project = self._create_sample_project('proj-test-running-build')
@@ -260,7 +260,7 @@ class TestAutonomousAndBugfix(unittest.TestCase):
             mode='execution',
             prompt='Build the running project',
         )
-        background_tasks = BackgroundTasks()
+        background_tasks = self.enterContext(patch('app.main._spawn_autonomous_build_worker'))
         with patch(
             'app.main.analyze_project_intelligence',
             return_value={
@@ -275,14 +275,14 @@ class TestAutonomousAndBugfix(unittest.TestCase):
                     main.api_autonomous_build(
                         waiting_project.id,
                         main.AutonomousBuildRequest(build_id='build-waiting-test'),
-                        background_tasks,
-                        self.db,
+                        Request({'type': 'http', 'headers': []}),
+                        user=None, db=self.db,
                     )
                 )
 
         self.assertEqual(raised.exception.status_code, 409)
         self.assertIn('Expense Tracker', raised.exception.detail['message'])
-        self.assertEqual(len(background_tasks.tasks), 0)
+        self.assertEqual(background_tasks.call_count, 0)
 
     def _queue_autonomous_task(self, project_id: str):
         project = self._create_sample_project(project_id)
@@ -314,17 +314,59 @@ class TestAutonomousAndBugfix(unittest.TestCase):
         )
         return project, task, artifact
 
+    def test_fast_agent_and_brief_overlap(self):
+        import threading
+        from uuid import uuid4
+        project, task, artifact = self._queue_autonomous_task('proj-overlap')
+        sections = project.sections
+        project.sections = []
+        for req in project.requirements:
+            req.approved = True
+        save_project(self.db, project)
+        started = threading.Event()
+        wrote = threading.Event()
+        bid = 'build-' + uuid4().hex
+        ws = main.AgentWorkspace(bid, persist=True, linked_project_id=project.id)
+
+        def compile_brief(snapshot):
+            started.set()
+            assert wrote.wait(3)
+            return sections
+
+        async def generate(**kwargs):
+            assert await asyncio.to_thread(started.wait, 3)
+            ws.write_file('index.html', '<html><body>Test</body></html>')
+            wrote.set()
+            return dict(build_id=bid, answer='Done', files=['index.html'], model_used='test:code'), False
+
+        try:
+            with (patch.dict('os.environ', BRIEFMIND_PARALLEL_BRIEF='1'),
+                  patch('app.main.compile_12_section_brief', side_effect=compile_brief) as compilation,
+                  patch('app.main._generate_with_timeout_recovery', new=generate)):
+                asyncio.run(main._run_autonomous_build_task(
+                    project.id, task['id'], bid, None, False,
+                    {'id': artifact['id']}, '# Plan', agent_mode='fast'))
+            finished = get_agent_task(self.db, task['id'])
+            self.assertEqual(finished['status'], 'COMPLETED', finished.get('error'))
+            self.assertEqual(compilation.call_count, 1)
+        finally:
+            import shutil
+            shutil.rmtree(ws.root, ignore_errors=True)
+
     def test_autonomous_build_fails_if_preview_http_health_is_not_verified(self) -> None:
         project, task, artifact = self._queue_autonomous_task('proj-preview-failed')
 
-        class Workspace:
-            root = Path('.')
+        test_root = Path(self._tmpdir.name)
+        (test_root / 'index.html').write_text('<main>Test</main>', encoding='utf-8')
 
-            def __init__(self, _build_id, *, persist=False):
-                pass
+        class Workspace:
+            root = test_root
+
+            def __init__(self, _build_id, *, persist=False, linked_project_id=None):
+                self.initial = linked_project_id is not None
 
             def list_files(self):
-                return ['index.html']
+                return [] if self.initial else ['index.html']
 
             def sync_to_database(self, *, replace=False):
                 return None
@@ -383,14 +425,17 @@ class TestAutonomousAndBugfix(unittest.TestCase):
     def test_autonomous_build_marks_ready_only_after_verified_preview(self) -> None:
         project, task, artifact = self._queue_autonomous_task('proj-preview-ready')
 
-        class Workspace:
-            root = Path('.')
+        test_root = Path(self._tmpdir.name)
+        (test_root / 'index.html').write_text('<main>Test</main>', encoding='utf-8')
 
-            def __init__(self, _build_id, *, persist=False):
-                pass
+        class Workspace:
+            root = test_root
+
+            def __init__(self, _build_id, *, persist=False, linked_project_id=None):
+                self.initial = linked_project_id is not None
 
             def list_files(self):
-                return ['index.html']
+                return [] if self.initial else ['index.html']
 
             def sync_to_database(self, *, replace=False):
                 return None

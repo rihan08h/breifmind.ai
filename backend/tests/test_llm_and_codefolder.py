@@ -121,7 +121,9 @@ class LLMAndCodeFolderTests(unittest.TestCase):
                         task='discovery',
                     )
 
-                self.assertEqual(primary_provider.generate_structured.call_count, 2)
+                # Quota exhaustion immediately switches providers. Other transient errors retry once.
+                expected_calls = 1 if getattr(failure, "status_code", None) == 429 else 2
+                self.assertEqual(primary_provider.generate_structured.call_count, expected_calls)
                 fallback_provider.generate_structured.assert_called_once()
                 self.assertEqual(response.parsed.value, 'recovered')
                 self.assertEqual(router.status()['active_model'], 'nvidia:nvidia-test-model')
