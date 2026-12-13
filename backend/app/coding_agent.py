@@ -19,6 +19,7 @@ from .agent_orchestrator import (
     format_history,
     run_langgraph_direct_agent,
 )
+from .file_events import notify
 from .gemini_client import AIServiceError
 
 # Keep generated projects outside `backend/` so `uvicorn --reload` inside `backend/`
@@ -35,16 +36,19 @@ You are BriefMind Code Builder, an agentic software engineer integrated into Bri
 Build and modify complete, runnable web applications from the user's requests and verified BriefMind project briefs.
 
 You have access to:
-1. Code Workspace tools (`list_project_files`, `read_project_file`, `write_project_file`, `delete_project_file`, `search_project_files`) scoped to this generated project. Publish each complete file immediately using write_project_file. Start with the entry page when scaffolding.
+1. Code Workspace tools (`list_project_files`, `read_project_file`, `write_project_file`, `delete_project_file`, `search_project_files`) scoped to this generated project. Publish each complete file immediately using write_project_file. Start with the entry page when scaffolding. After that, group up to four small related configuration files with write_multiple_project_files.
 2. BriefMind Intelligence MCP tools (`list_briefmind_projects`, `get_project_context`, `get_brief_sections`, `search_project_knowledge`) to read verified requirements, user roles, workflows, data entities, and 12-section Engineering Briefs.
 
 WORKFLOW RULES:
-- When a BriefMind project ID is linked or referenced, inspect it with `get_project_context` and `get_brief_sections` FIRST so your implementation faithfully satisfies every confirmed requirement, workflow, role, data entity, and acceptance criterion.
+- When a BriefMind project ID is linked or referenced and approved context is absent, inspect it with `get_project_context` and `get_brief_sections` FIRST so your implementation faithfully satisfies every confirmed requirement, workflow, role, data entity, and acceptance criterion.
 - Use the workspace file tools to inspect and create/update project files; never claim a file was created unless a tool confirms it.
-- Prefer a complete, polished, responsive web application with clean architecture, sensible styling, and a README with setup/run instructions.
+- Prefer clean, modular, visually polished, fast-booting web applications (modern HTML/CSS/JS, Vite + React, or lightweight pure-JS Node/Express) with complete end-to-end interactive flows, realistic seed data, and zero stubbed buttons or TODOs.
+- NEVER use native C++ npm packages like `sqlite3`, `better-sqlite3`, or `bcrypt` (use localStorage, in-memory/JSON storage, or Node built-in `crypto`/`bcryptjs`), NEVER put `"install": "npm install"` in `package.json`, and NEVER `require()` a `.sql` file.
+- If building a Node/Express server, always bind `process.env.PORT || 3000` on `0.0.0.0`, and create every view template and asset referenced by your routes/HTML.
+- If building a Vite application, always set `server: { host: '0.0.0.0', allowedHosts: true }` in `vite.config.js` so isolated cloud previews never return HTTP 403.
 - When a request is actionable, start implementing instead of only describing a plan. Ask a concise question only when a missing decision prevents safe implementation.
 - Work only inside the provided project workspace. Never create secrets, `.env` files, or API keys in source files, access data outside the workspace, or claim to have run commands or tests.
-- Finish with a concise summary listing the generated files and how they map to the requirements. The application is delivered as a downloadable ZIP.
+- Finish with a concise summary listing the generated files and how they map to the requirements.
 """
 
 _PROJECT_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{1,80}$')
@@ -95,6 +99,7 @@ class AgentWorkspace:
     ):
         self.project_id = project_id
         self.linked_project_id = linked_project_id
+        self.approved_context_supplied = False
         self.persist = persist
         self.root = _project_root(project_id)
         if self.persist:
@@ -146,6 +151,7 @@ class AgentWorkspace:
                 ),
             )
             db.commit()
+        notify(self.project_id)
 
     def _remove_persisted_path(self, path: str, *, recursive: bool = False) -> None:
         from .database import db_session
@@ -167,6 +173,7 @@ class AgentWorkspace:
                     (self.project_id, path),
                 )
             db.commit()
+        notify(self.project_id)
 
     def sync_to_database(self, *, replace: bool = False) -> None:
         if not self.persist:
@@ -402,12 +409,15 @@ async def _invoke_agent(
     message: str,
     history: list[dict[str, str]],
     task: str = 'coding',
+    preferred_model: str | None = None,
 ) -> dict[str, Any] | str:
     from .inprocess_mcp_tools import build_intelligence_tools, build_workspace_tools
 
     linked_project_id = getattr(workspace, 'linked_project_id', None)
     system_prompt = SYSTEM_INSTRUCTION
-    if linked_project_id:
+    if workspace.approved_context_supplied:
+        system_prompt += '\nApproved context is supplied. Skip project lookups and start implementing.'
+    elif linked_project_id:
         system_prompt += (
             f'\n\nLinked BriefMind Project ID: "{linked_project_id}". '
             f'Inspect it first using `get_project_context(project_id="{linked_project_id}")` '
@@ -415,12 +425,15 @@ async def _invoke_agent(
         )
 
     ws_tools, ws_map = build_workspace_tools(workspace)
-    # A batch tool call cannot execute until the last file's arguments have arrived.
-    ws_tools = [tool for tool in ws_tools if tool.name != 'write_multiple_project_files']
-    intel_tools, intel_map = build_intelligence_tools(
-        default_project_id=linked_project_id,
-        mode='readonly',
-    )
+    intel_tools, intel_map = [], {}
+    if not workspace.approved_context_supplied:
+        intel_tools, intel_map = build_intelligence_tools(
+            default_project_id=linked_project_id,
+            mode='readonly',
+        )
+    clean_pref = (preferred_model or '').strip()
+    if clean_pref.lower() == 'auto':
+        clean_pref = ''
     try:
         return await run_langgraph_direct_agent(
             all_tools=[*ws_tools, *intel_tools],
@@ -430,6 +443,7 @@ async def _invoke_agent(
             history=history,
             recursion_limit=48,
             temperature=0.2,
+            preferred_model=clean_pref or None,
             task=task,
         )
     except AIServiceError as exc:
@@ -442,6 +456,8 @@ async def answer_with_agent_async(
     history: list[dict[str, str]] | None = None,
     linked_project_id: str | None = None,
     task: str = 'coding',
+    approved_context_supplied: bool = False,
+    preferred_model: str | None = None,
 ) -> dict[str, Any]:
     clean_message = (message or '').strip()
     if not clean_message or len(clean_message) > MAX_MESSAGE_LENGTH:
@@ -452,24 +468,24 @@ async def answer_with_agent_async(
         linked_project_id=linked_project_id,
         persist=True,
     )
+    workspace.approved_context_supplied = approved_context_supplied
     formatted_history = _format_history_input(history)
-    if task == 'coding':
-        raw_result = await _invoke_agent(workspace, clean_message, formatted_history)
-    else:
-        raw_result = await _invoke_agent(
-            workspace,
-            clean_message,
-            formatted_history,
-            task=task,
-        )
+    invoke_kwargs: dict[str, Any] = {}
+    if task != 'coding':
+        invoke_kwargs['task'] = task
+    if preferred_model and preferred_model.strip().lower() != 'auto':
+        invoke_kwargs['preferred_model'] = preferred_model.strip()
+    raw_result = await _invoke_agent(workspace, clean_message, formatted_history, **invoke_kwargs)
     if isinstance(raw_result, str):
         answer = raw_result
         tool_trace: list[dict[str, Any]] = []
         model_used = 'unknown'
+        fallback_from = ''
     else:
         answer = raw_result['answer']
         tool_trace = raw_result.get('tool_trace', [])
         model_used = raw_result.get('model_used') or 'unknown'
+        fallback_from = raw_result.get('fallback_from') or ''
 
     return {
         'build_id': workspace.project_id,
@@ -479,6 +495,7 @@ async def answer_with_agent_async(
         'files': workspace.list_files(),
         'tool_trace': tool_trace,
         'model_used': model_used,
+        'fallback_from': fallback_from,
     }
 
 

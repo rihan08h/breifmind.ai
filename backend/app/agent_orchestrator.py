@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack
 import asyncio
+from functools import lru_cache
 import os
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from .gemini_client import AIServiceError
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 MAX_HISTORY_MESSAGES = 20
 MAX_MESSAGE_LENGTH = 16_000
+AGENT_INVOKE_TIMEOUT_SECONDS = float(os.getenv('AGENT_INVOKE_TIMEOUT_SECONDS', '300'))
 
 _SAFE_SUBPROCESS_ENV_KEYS = (
     'PATH',
@@ -94,6 +96,7 @@ def format_history(history: list[dict[str, str]] | None) -> list[tuple[str, str]
     return formatted
 
 
+@lru_cache(maxsize=1)
 def _load_agent_modules():
     try:
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -255,13 +258,13 @@ async def run_langgraph_direct_agent(
             temperature=temperature,
             preferred_model_id=preferred_model,
         )
-        agent = create_react_agent(routed_model, all_tools)
+        agent = await asyncio.to_thread(create_react_agent, routed_model, all_tools)
         result = await asyncio.wait_for(
             agent.ainvoke(
                 {'messages': messages},
                 config={'recursion_limit': recursion_limit},
             ),
-            timeout=170.0,
+            timeout=AGENT_INVOKE_TIMEOUT_SECONDS,
         )
         answer, tool_trace = _extract_answer_and_trace(
             result.get('messages', []),
@@ -274,6 +277,7 @@ async def run_langgraph_direct_agent(
             'answer': answer,
             'tool_trace': tool_trace,
             'model_used': model_usage.get('model_used', 'routed'),
+            'fallback_from': model_usage.get('fallback_from', ''),
         }
     except provider_error as exc:
         raise AIServiceError(str(exc), status_code=exc.status_code) from exc
@@ -357,7 +361,7 @@ async def run_langgraph_mcp_agent(
                 temperature=temperature,
                 preferred_model_id=preferred_model,
             )
-            agent = create_react_agent(routed_model, all_tools)
+            agent = await asyncio.to_thread(create_react_agent, routed_model, all_tools)
             result = await asyncio.wait_for(
                 agent.ainvoke(
                     {'messages': messages},

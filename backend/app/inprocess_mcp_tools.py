@@ -28,6 +28,18 @@ from .repository import (
 )
 
 
+class NoArgs(BaseModel):
+    pass
+
+
+class FilePath(BaseModel):
+    path: str
+
+
+class SearchInput(BaseModel):
+    query: str
+
+
 class FileWriteItem(BaseModel):
     path: str = Field(..., description='Relative POSIX file path inside workspace, e.g. src/App.jsx')
     content: str = Field(..., description='Complete text content of the file')
@@ -36,7 +48,8 @@ class FileWriteItem(BaseModel):
 class BatchWriteInput(BaseModel):
     files: list[FileWriteItem] = Field(
         ...,
-        description='List of files to create or overwrite in one fast batch operation',
+        min_length=1, max_length=4,
+        description='Up to four small related files',
     )
 
 
@@ -297,15 +310,15 @@ def build_workspace_tools(workspace: AgentWorkspace) -> tuple[list[Any], dict[st
         return json.dumps(workspace.search_files(query), ensure_ascii=False)
 
     tools = [
-        StructuredTool.from_function(list_project_files),
-        StructuredTool.from_function(read_project_file),
-        StructuredTool.from_function(write_project_file),
+        StructuredTool.from_function(list_project_files, args_schema=NoArgs),
+        StructuredTool.from_function(read_project_file, args_schema=FilePath),
+        StructuredTool.from_function(write_project_file, args_schema=FileWriteItem),
         StructuredTool.from_function(
             write_multiple_project_files,
             args_schema=BatchWriteInput,
         ),
-        StructuredTool.from_function(delete_project_file),
-        StructuredTool.from_function(search_project_files),
+        StructuredTool.from_function(delete_project_file, args_schema=FilePath),
+        StructuredTool.from_function(search_project_files, args_schema=SearchInput),
     ]
     server_map = {t.name: server_name for t in tools}
     return tools, server_map
