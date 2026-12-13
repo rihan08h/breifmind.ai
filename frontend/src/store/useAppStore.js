@@ -128,15 +128,15 @@ export const useAppStore = create(
         }
       },
 
-      loginUser: async (credentials) => {
-        const res = await loginUserRemote(credentials);
+      loginUser: async (credentials, options = {}) => {
+        const res = await loginUserRemote(credentials, options);
         setAuthTokens(res.access_token);
         set({ currentUser: res.user });
         return res.user;
       },
 
-      registerUser: async (payload) => {
-        const res = await registerUserRemote(payload);
+      registerUser: async (payload, options = {}) => {
+        const res = await registerUserRemote(payload, options);
         setAuthTokens(res.access_token);
         set({ currentUser: res.user });
         return res.user;
@@ -324,9 +324,9 @@ export const useAppStore = create(
         }
       },
 
-      discoverInProject: async (projectId, prompt) => {
+      discoverInProject: async (projectId, prompt, options = {}) => {
         try {
-          const project = await discoverProjectPromptRemote(projectId, prompt);
+          const project = await discoverProjectPromptRemote(projectId, prompt, options);
           get().upsertProject(project);
           return project;
         } catch (error) {

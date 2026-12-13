@@ -5,8 +5,8 @@ export const TIMEOUT_DEFAULT_MS = 30000;
 export const TIMEOUT_AUTH_MS = 45000;
 export const TIMEOUT_BUILD_SUBMIT_MS = 30000;
 export const TIMEOUT_TASK_POLL_MS = 15000;
-export const TIMEOUT_AI_DISCOVERY_MS = 90000;
-export const TIMEOUT_CODE_CHAT_MS = 120000;
+export const TIMEOUT_AI_DISCOVERY_MS = 120000;
+export const TIMEOUT_CODE_CHAT_MS = 300000;
 let accessToken = null;
 let refreshRequest = null;
 
@@ -87,40 +87,103 @@ export function getAccessToken() {
   return accessToken;
 }
 
-export async function registerUserRemote({ email, name, password }) {
-  const res = await apiClient.post(
-    '/api/auth/register',
-    { email, name, password },
-    { timeout: TIMEOUT_AUTH_MS }
-  );
-  return res.data;
+export function isTransientNetworkError(error) {
+  if (!error) return false;
+  if (error.name === 'CanceledError' || error.code === 'ERR_CANCELED') return false;
+  const status = error.response?.status;
+  if (status === 502 || status === 503 || status === 504) return true;
+  if (!error.response) {
+    return (
+      error.code === 'ERR_NETWORK' ||
+      error.code === 'ECONNABORTED' ||
+      error.code === 'ETIMEDOUT' ||
+      /network error|timeout/i.test(String(error.message || ''))
+    );
+  }
+  return false;
 }
 
-export async function loginUserRemote({ email, password }) {
-  const res = await apiClient.post(
-    '/api/auth/login',
-    { email, password },
-    { timeout: TIMEOUT_AUTH_MS }
+export async function withColdStartRetry(
+  requestFn,
+  { delaysMs = [2500, 4500, 7000, 10000], onRetry = null } = {}
+) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await requestFn();
+    } catch (error) {
+      if (!isTransientNetworkError(error) || attempt >= delaysMs.length) {
+        throw error;
+      }
+      const delay = delaysMs[attempt];
+      attempt += 1;
+      try {
+        onRetry?.(attempt, delaysMs.length, delay);
+      } catch {
+        // Ignore UI callback errors
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+export async function registerUserRemote({ email, name, password }, options = {}) {
+  return withColdStartRetry(
+    async () => {
+      const res = await apiClient.post(
+        '/api/auth/register',
+        { email, name, password },
+        { timeout: TIMEOUT_AUTH_MS }
+      );
+      return res.data;
+    },
+    { onRetry: options?.onRetry }
   );
-  return res.data;
+}
+
+export async function loginUserRemote({ email, password }, options = {}) {
+  return withColdStartRetry(
+    async () => {
+      const res = await apiClient.post(
+        '/api/auth/login',
+        { email, password },
+        { timeout: TIMEOUT_AUTH_MS }
+      );
+      return res.data;
+    },
+    { onRetry: options?.onRetry }
+  );
 }
 
 export async function fetchCurrentUserRemote() {
-  const res = await apiClient.get('/api/auth/me');
-  return res.data;
+  return withColdStartRetry(async () => {
+    const res = await apiClient.get('/api/auth/me');
+    return res.data;
+  });
 }
 
 export async function fetchAuthConfigRemote() {
-  const res = await apiClient.get('/api/auth/config');
-  return res.data;
+  return withColdStartRetry(
+    async () => {
+      const res = await apiClient.get('/api/auth/config', { timeout: 25000 });
+      return res.data;
+    },
+    { delaysMs: [2000, 4000, 6000] }
+  );
 }
 
 export async function restoreAuthSessionRemote() {
-  const res = await apiClient.post('/api/auth/refresh', null, {
-    _skipAuthRefresh: true,
-  });
-  setAuthTokens(res.data.access_token);
-  return res.data.user;
+  return withColdStartRetry(
+    async () => {
+      const res = await apiClient.post('/api/auth/refresh', null, {
+        _skipAuthRefresh: true,
+        timeout: TIMEOUT_AUTH_MS,
+      });
+      setAuthTokens(res.data.access_token);
+      return res.data.user;
+    },
+    { delaysMs: [2000, 4000] }
+  );
 }
 
 export async function logoutUserRemote() {
@@ -240,6 +303,8 @@ export async function chatWithCodeAgentRemote({
   projectId,
   linkedProjectId,
   history,
+  preferredModel = null,
+  agentMode = null,
 }) {
   const res = await apiClient.post(
     '/api/agent/chat',
@@ -248,8 +313,10 @@ export async function chatWithCodeAgentRemote({
       project_id: projectId || null,
       linked_project_id: linkedProjectId || null,
       history: history || [],
+      preferred_model: preferredModel && preferredModel !== 'auto' ? preferredModel : null,
+      agent_mode: agentMode || null,
     },
-    { timeout: 180000 }
+    { timeout: TIMEOUT_CODE_CHAT_MS }
   );
   return res.data;
 }
@@ -325,8 +392,10 @@ export function getAgentProjectZipUrl(projectId) {
 }
 
 export async function fetchProjects() {
-  const res = await apiClient.get('/api/projects');
-  return res.data;
+  return withColdStartRetry(async () => {
+    const res = await apiClient.get('/api/projects');
+    return res.data;
+  });
 }
 
 export async function fetchProjectById(projectId) {
@@ -335,19 +404,29 @@ export async function fetchProjectById(projectId) {
 }
 
 export async function createEmptyProjectRemote(name) {
-  const res = await apiClient.post('/api/projects/empty', { name });
-  return res.data;
+  return withColdStartRetry(async () => {
+    const res = await apiClient.post('/api/projects/empty', { name });
+    return res.data;
+  });
 }
 
-export async function discoverProjectPromptRemote(projectId, prompt) {
+export async function discoverProjectPromptRemote(projectId, prompt, options = {}) {
   const res = await apiClient.post(
     `/api/projects/${encodeURIComponent(projectId)}/discover`,
-    { prompt },
-    { timeout: 120000 }
+    {
+      prompt,
+      preferred_model:
+        options.preferredModel && options.preferredModel !== 'auto'
+          ? options.preferredModel
+          : null,
+      agent_mode: options.agentMode || null,
+    },
+    { timeout: TIMEOUT_AI_DISCOVERY_MS }
   );
   return {
     ...res.data,
     _model_used: res.headers?.['x-briefmind-model'] || '',
+    _fallback_from: res.headers?.['x-briefmind-fallback'] || '',
   };
 }
 
@@ -357,6 +436,8 @@ export async function analyzePromptRemote({
   domainHint,
   pmOwner,
   engLead,
+  preferredModel = null,
+  agentMode = null,
 }) {
   const res = await apiClient.post(
     '/api/projects/analyze',
@@ -366,12 +447,15 @@ export async function analyzePromptRemote({
       domain_hint: domainHint || null,
       pm_owner: pmOwner,
       eng_lead: engLead,
+      preferred_model: preferredModel && preferredModel !== 'auto' ? preferredModel : null,
+      agent_mode: agentMode || null,
     },
-    { timeout: 120000 }
+    { timeout: TIMEOUT_AI_DISCOVERY_MS }
   );
   return {
     ...res.data,
     _model_used: res.headers?.['x-briefmind-model'] || '',
+    _fallback_from: res.headers?.['x-briefmind-fallback'] || '',
   };
 }
 
@@ -380,18 +464,30 @@ export async function deleteProjectRemote(projectId) {
   return res.data;
 }
 
-export async function answerQuestionRemote(projectId, questionId, answer, saveOnly = false) {
+export async function answerQuestionRemote(
+  projectId,
+  questionId,
+  answer,
+  saveOnly = false,
+  options = {}
+) {
   const res = await apiClient.post(
-    `/api/projects/${projectId}/answer${saveOnly ? "?save_only=true" : ""}`,
+    `/api/projects/${projectId}/answer${saveOnly ? "?save_only=true" : "?save_first=true"}`,
     {
       question_id: questionId,
       answer,
+      preferred_model:
+        options.preferredModel && options.preferredModel !== 'auto'
+          ? options.preferredModel
+          : null,
+      agent_mode: options.agentMode || null,
     },
-    { timeout: 120000 }
+    { timeout: TIMEOUT_AI_DISCOVERY_MS }
   );
   return {
     ...res.data,
     _model_used: res.headers?.['x-briefmind-model'] || '',
+    _fallback_from: res.headers?.['x-briefmind-fallback'] || '',
   };
 }
 
@@ -630,7 +726,14 @@ export async function approveRequirementSummaryRemote(projectId, note = '') {
 
 export async function autonomousBuildRemote(
   projectId,
-  { buildId = null, message = null, startPreview = true, idempotencyKey = null } = {}
+  {
+    buildId = null,
+    message = null,
+    startPreview = true,
+    idempotencyKey = null,
+    preferredModel = null,
+    agentMode = null,
+  } = {}
 ) {
   const headers = idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {};
   const res = await apiClient.post(
@@ -640,6 +743,8 @@ export async function autonomousBuildRemote(
       message: message || null,
       start_preview: startPreview,
       idempotency_key: idempotencyKey || null,
+      preferred_model: preferredModel && preferredModel !== 'auto' ? preferredModel : null,
+      agent_mode: agentMode || null,
     },
     { timeout: TIMEOUT_BUILD_SUBMIT_MS, headers }
   );

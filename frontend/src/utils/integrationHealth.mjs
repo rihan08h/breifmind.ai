@@ -37,7 +37,8 @@ export function summarizeRuntime(health, diagnostics) {
   }
   const ai = health.ai || {};
   const provider = diagnostics?.provider;
-  const configured = provider?.configured ?? ai.gemini_configured;
+  const configured = provider?.configured ?? (Array.isArray(ai.configured_providers)
+    ? ai.configured_providers.length > 0 : ai.gemini_configured);
   const mcpServers = Array.isArray(diagnostics?.mcp?.servers)
     ? diagnostics.mcp.servers
     : Array.isArray(health.mcp_servers)
@@ -50,7 +51,7 @@ export function summarizeRuntime(health, diagnostics) {
 
   return {
     provider:
-      provider?.name ||
+      provider?.name || ai.configured_providers?.join(', ') ||
       (typeof ai.gemini_configured === 'boolean' ? 'Google Gemini' : 'Unknown'),
     model:
       provider?.active_model ||
