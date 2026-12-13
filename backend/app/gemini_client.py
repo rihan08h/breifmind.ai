@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
@@ -244,6 +245,7 @@ def generate_structured_with_fallback(
     return response.parsed
 
 
+@lru_cache(maxsize=32)
 def _module_available(name: str) -> bool:
     try:
         return find_spec(name) is not None
@@ -262,6 +264,10 @@ def get_ai_runtime_status() -> dict[str, Any]:
 
     router_status = get_router().status()
     providers = {item['name']: item for item in router_status.get('providers', [])}
+    configured_names = [p['display_name'] for p in providers.values() if p.get('configured')]
+    routed = get_router().rank_candidates(task='discovery', require_structured=True, prefer_low_cost=True, cached_only=True)
+    names = list(dict.fromkeys(spec.model_name for spec, _ in routed))
+    groq_names = get_router().registry.cached_names('groq') if providers.get('groq', {}).get('configured') else None
     nvidia_configured = bool(providers.get('nvidia', {}).get('configured'))
     genai_ready = _module_available('google.genai')
     agent_sdk_ready = all(
@@ -275,15 +281,17 @@ def get_ai_runtime_status() -> dict[str, Any]:
         )
     )
     return {
+        'configured_providers': configured_names,
         'gemini_configured': configured,
         'nvidia_configured': nvidia_configured,
-        'primary_model': router_status.get('active_model') or _ACTIVE_MODEL or get_primary_model(),
-        'fallback_models': candidate_models(),
-        'fallback_source': 'env' if configured_fallback_models() else (
-            'discovered' if _DISCOVERY_CACHE.get('models') else 'none'
-        ),
+        'groq_verified_models': sorted({m['model_name'] for m in router_status['models']
+                                        if m['provider'] == 'groq' and m['model_name'] in (groq_names or ())}),
+        'groq_configured': bool(providers.get('groq', {}).get('configured')),
+        'primary_model': router_status.get('active_model') or _ACTIVE_MODEL or (names[0] if names else ('Pending discovery' if configured_names else 'Unconfigured')),
+        'fallback_models': names[1:] if names else [],
+        'fallback_source': 'router' if len(names) > 1 else 'none',
         'genai_sdk_ready': genai_ready,
-        'agent_sdk_ready': agent_sdk_ready,
+        'agent_sdk_ready': agent_sdk_ready and ('Groq LPU' not in configured_names or _module_available('langchain_groq')),
     }
 
 

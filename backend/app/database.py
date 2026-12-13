@@ -1,6 +1,8 @@
 from contextlib import contextmanager
 from pathlib import Path
 import os
+from time import perf_counter
+from .latency import increment, record
 import sqlite3
 import threading
 from typing import Any, Iterable, Sequence
@@ -140,35 +142,83 @@ class PostgresConnectionAdapter:
     def __init__(self, raw_conn: Any, pool: Any = None):
         self._conn = raw_conn
         self._pool = pool
+        self._closed = False
 
     def execute(self, sql: str, params: Iterable[Any] | None = None) -> _PostgresCursorAdapter:
+        if self._closed:
+            raise RuntimeError('Connection is closed')
+        if self._conn is None:
+            started = perf_counter()
+            self._conn = self._pool.getconn()
+            record('db_checkout', started)
+        started = perf_counter()
         pg_sql = _convert_qmark_to_pyformat(sql)
         cur = self._conn.cursor()
         if params is None:
             cur.execute(pg_sql)
         else:
             cur.execute(pg_sql, tuple(params))
+        record('db_execute', started)
+        increment('db_queries')
         return _PostgresCursorAdapter(cur)
 
     def commit(self) -> None:
-        self._conn.commit()
+        if self._conn is not None:
+            self._conn.commit()
 
     def rollback(self) -> None:
-        self._conn.rollback()
+        if self._conn is not None:
+            self._conn.rollback()
+
+    def release_read(self):
+        if self._pool is not None and self._conn is not None:
+            conn, self._conn = self._conn, None
+            try:
+                if not conn.closed:
+                    conn.rollback()
+            except Exception:
+                conn.close()
+            finally:
+                self._pool.putconn(conn)
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         if self._pool is not None:
-            try:
-                if getattr(self._conn, 'closed', 0) == 0:
-                    self._conn.rollback()
-                    self._pool.putconn(self._conn)
-                    return
-            except Exception:
-                pass
+            self.release_read()
+            return
         try:
             self._conn.close()
         except Exception:
             pass
+
+
+def _create_pg_pool(pg_pool_mod: Any, clean_url: str) -> Any:
+    return pg_pool_mod.ThreadedConnectionPool(
+        minconn=1,
+        maxconn=10,
+        dsn=clean_url,
+        connect_timeout=10,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+    )
+
+
+def release_read(db):
+    # Only at explicit read boundaries or immediately after a commit.
+    if isinstance(db, PostgresConnectionAdapter):
+        db.release_read()
+
+
+def close_pool():
+    global _PG_POOL, _PG_POOL_URL
+    with _PG_POOL_LOCK:
+        pool, _PG_POOL, _PG_POOL_URL = _PG_POOL, None, ''
+    if pool is not None:
+        (pool.close if hasattr(pool, 'close') else pool.closeall)()
 
 
 def _connect_postgres(url: str) -> PostgresConnectionAdapter:
@@ -176,7 +226,26 @@ def _connect_postgres(url: str) -> PostgresConnectionAdapter:
     clean_url = _normalize_postgres_url(url)
     try:
         import psycopg  # type: ignore[import-not-found]
-        return PostgresConnectionAdapter(psycopg.connect(clean_url, connect_timeout=8))
+        try:
+            from psycopg_pool import ConnectionPool
+        except ImportError:
+            return PostgresConnectionAdapter(psycopg.connect(clean_url, connect_timeout=8))
+        with _PG_POOL_LOCK:
+            if _PG_POOL is None or _PG_POOL_URL != clean_url:
+                previous = _PG_POOL
+                _PG_POOL = ConnectionPool(
+                    conninfo=clean_url, min_size=0, max_size=int(os.getenv('BRIEFMIND_DB_POOL_MAX', '10')),
+                    kwargs={'connect_timeout': 10, 'prepare_threshold': None,
+                            'keepalives': 1, 'keepalives_idle': 30, 'keepalives_interval': 10,
+                            'keepalives_count': 5}, timeout=8,
+                    check=ConnectionPool.check_connection, open=True,
+                )
+                _PG_POOL_URL = clean_url
+                if previous is not None:
+                    previous.close()
+            pool = _PG_POOL
+        # Never block other borrowers while waiting for a free connection.
+        return PostgresConnectionAdapter(None, pool=pool)
     except ImportError:
         pass
     try:
@@ -185,27 +254,64 @@ def _connect_postgres(url: str) -> PostgresConnectionAdapter:
 
         with _PG_POOL_LOCK:
             if _PG_POOL is None or _PG_POOL_URL != clean_url:
-                _PG_POOL = pg_pool.ThreadedConnectionPool(
-                    minconn=1,
-                    maxconn=10,
-                    dsn=clean_url,
-                    connect_timeout=8,
-                )
+                _PG_POOL = _create_pg_pool(pg_pool, clean_url)
                 _PG_POOL_URL = clean_url
-            raw_conn = _PG_POOL.getconn()
-            # Discard stale idle connections closed by Supabase pooler and reconnect cleanly
-            try:
-                if getattr(raw_conn, 'closed', 0) != 0:
-                    raise RuntimeError('closed')
-                with raw_conn.cursor() as probe_cur:
-                    probe_cur.execute('SELECT 1')
-            except Exception:
+
+            last_exc: Exception | None = None
+            for attempt in range(4):
                 try:
-                    _PG_POOL.putconn(raw_conn, close=True)
-                except Exception:
-                    pass
-                raw_conn = _PG_POOL.getconn()
-        return PostgresConnectionAdapter(raw_conn, pool=_PG_POOL)
+                    raw_conn = _PG_POOL.getconn()
+                except Exception as exc:
+                    last_exc = exc
+                    # Rebuild pool if exhausted or corrupted
+                    try:
+                        _PG_POOL.closeall()
+                    except Exception:
+                        pass
+                    _PG_POOL = _create_pg_pool(pg_pool, clean_url)
+                    _PG_POOL_URL = clean_url
+                    continue
+
+                # Discard stale idle connections closed by Supabase pooler and keep probing
+                try:
+                    if getattr(raw_conn, 'closed', 0) != 0:
+                        raise RuntimeError('closed')
+                    with raw_conn.cursor() as probe_cur:
+                        probe_cur.execute('SELECT 1')
+                    raw_conn.rollback()
+                    return PostgresConnectionAdapter(raw_conn, pool=_PG_POOL)
+                except Exception as exc:
+                    last_exc = exc
+                    try:
+                        _PG_POOL.putconn(raw_conn, close=True)
+                    except Exception:
+                        try:
+                            raw_conn.close()
+                        except Exception:
+                            pass
+                    if attempt >= 2:
+                        try:
+                            _PG_POOL.closeall()
+                        except Exception:
+                            pass
+                        _PG_POOL = _create_pg_pool(pg_pool, clean_url)
+                        _PG_POOL_URL = clean_url
+
+            # Final direct connection fallback if pool attempts failed
+            try:
+                direct_conn = psycopg2.connect(
+                    dsn=clean_url,
+                    connect_timeout=10,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=5,
+                )
+                return PostgresConnectionAdapter(direct_conn, pool=None)
+            except Exception:
+                if last_exc is not None:
+                    raise last_exc
+                raise
     except ImportError as exc:
         raise RuntimeError(
             'PostgreSQL driver not installed. Run: pip install "psycopg[binary]"'
@@ -417,6 +523,14 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_reviews_project_time ON requirement_reviews(project_id, created_at DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_agent_builds_linked_project ON agent_builds(linked_project_id)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_agent_tasks_project_updated ON agent_tasks(project_id, updated_at DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_agent_tasks_status_mode ON agent_tasks(status, mode)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_project_members_user_id ON project_members(user_id)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_artifacts_project_created ON artifacts(project_id, created_at DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_snapshots_build_created ON workspace_snapshots(build_id, created_at DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_brief_versions_project_num ON brief_versions(project_id, version_number DESC)')
         conn.commit()
     _INITIALIZED_DATABASES.add(get_database_url() or get_db_path())
 

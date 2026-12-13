@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import re
+import json
+from functools import lru_cache
+from typing import NamedTuple
 import sqlite3
 import unicodedata
 import uuid
@@ -14,6 +17,7 @@ from typing import Any, Literal
 
 import networkx as nx
 
+from .latency import increment, record
 from .repository import now_iso
 from .schemas import ProjectRecord, RequirementNode
 
@@ -133,17 +137,47 @@ def verify_requirement_evidence(
     }
 
 
+class _Node(NamedTuple):
+    id: str
+    code: str
+    status: str
+    is_blocker: bool
+    depends_on: tuple[str, ...]
+
+
 def build_dependency_graph(project: ProjectRecord) -> dict[str, Any]:
+    # Cache structural facts only. Evidence, permissions, approvals and reviews
+    # are always evaluated against the current snapshot. Return a fresh copy.
+    nodes = tuple(_Node(r.id, r.code, r.status, r.is_blocker, tuple(r.depends_on))
+                  for r in project.requirements)
+    if len(nodes) > 100:
+        increment('cache_misses')
+        return _graph(nodes)
+    before_hits = _graph_json.cache_info().hits
+    raw = _graph_json(project.id, nodes)
+    if _graph_json.cache_info().hits > before_hits:
+        increment('cache_hits')
+    else:
+        increment('cache_misses')
+    return json.loads(raw)
+
+
+@lru_cache(maxsize=64)
+def _graph_json(project_id, nodes):
+    return json.dumps(_graph(nodes), separators=(',', ':'))
+
+
+def _graph(nodes):
     """Build a NetworkX DiGraph of requirements: edge A -> B means B depends on A."""
     graph = nx.DiGraph()
-    by_id = {req.id: req for req in project.requirements}
+    by_id = {req.id: req for req in nodes}
 
-    for req in project.requirements:
+    for req in nodes:
         graph.add_node(req.id, code=req.code, status=req.status, is_blocker=req.is_blocker)
 
     edges: list[dict[str, str]] = []
     dangling: list[dict[str, str]] = []
-    for req in project.requirements:
+    for req in nodes:
         for dep_id in req.depends_on:
             if dep_id in by_id:
                 graph.add_edge(dep_id, req.id)
@@ -164,7 +198,7 @@ def build_dependency_graph(project: ProjectRecord) -> dict[str, Any]:
         topo_order = []
 
     impact: list[dict[str, Any]] = []
-    for req in project.requirements:
+    for req in nodes:
         descendants = nx.descendants(graph, req.id)
         if descendants or req.is_blocker:
             impact.append({
