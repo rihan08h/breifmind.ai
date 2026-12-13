@@ -7,3 +7,11 @@ build/
 backend/generated_projects/
 generated_projects/
 _archive/
+# Python generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.db
+*.db-wal
+*.db-shm
