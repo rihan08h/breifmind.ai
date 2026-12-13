@@ -95,11 +95,15 @@ class AnalyzePromptRequest(BaseModel):
     domain_hint: Optional[str] = None
     pm_owner: str = ''
     eng_lead: str = ''
+    preferred_model: Optional[str] = None
+    agent_mode: Optional[str] = None
 
 
 class AnswerQuestionRequest(BaseModel):
     question_id: str
     answer: str = Field(..., min_length=1)
+    preferred_model: Optional[str] = None
+    agent_mode: Optional[str] = None
 
 
 class UpdateRequirementRequest(BaseModel):
@@ -149,6 +153,8 @@ class CodeAgentRequest(BaseModel):
     linked_project_id: Optional[str] = None
     history: List[CodeAgentMessage] = Field(default_factory=list, max_length=20)
     task: Literal['coding', 'debugging'] = 'coding'
+    preferred_model: Optional[str] = None
+    agent_mode: Optional[str] = None
 
 
 class AgentToolTraceItem(BaseModel):
@@ -170,6 +176,8 @@ class ProjectAgentMessage(BaseModel):
 class ProjectAgentRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=16000)
     history: List[CodeAgentMessage] = Field(default_factory=list, max_length=20)
+    preferred_model: Optional[str] = None
+    agent_mode: Optional[str] = None
 
 
 class ProjectAgentResponse(BaseModel):

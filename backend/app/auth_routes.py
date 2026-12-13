@@ -13,7 +13,9 @@ import jwt
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from .database import get_connection
+from .database import get_connection, release_read
+from .latency import record
+from time import perf_counter
 from .repository import now_iso
 from .security import (
     SlidingWindowRateLimiter,
@@ -132,6 +134,7 @@ def get_optional_user(
     authorization: Optional[str] = Header(default=None),
     db: sqlite3.Connection = Depends(_get_db),
 ) -> Optional[UserProfile]:
+    started = perf_counter()
     if not authorization or not authorization.lower().startswith('bearer '):
         return None
     token = authorization.split(' ', 1)[1].strip()
@@ -152,6 +155,8 @@ def get_optional_user(
         """,
         (payload['sub'], session_id, datetime.now(timezone.utc).isoformat()),
     ).fetchone()
+    release_read(db)
+    record('auth', started)
     if not row:
         raise HTTPException(status_code=401, detail='User account no longer exists.')
     return UserProfile(**dict(row))

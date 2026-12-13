@@ -14,6 +14,7 @@ import tempfile
 import time
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
+from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, get_args
@@ -50,6 +51,7 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+@lru_cache(maxsize=32)
 def _module_available(name: str) -> bool:
     try:
         return find_spec(name) is not None
@@ -227,9 +229,35 @@ def _sandbox_status() -> dict[str, Any]:
         return {'docker_cli': bool(shutil.which('docker')), 'daemon_ready': False}
 
 
+def _verified_models_list() -> list[dict[str, Any]]:
+    """Return only eligible/verified models (Groq appears only after /models verification)."""
+    try:
+        from LLM import get_router
+
+        router = get_router()
+        eligible = router.registry.eligible_models(cached_only=True)
+        providers = router.registry.providers
+        return [
+            {
+                'id': m.id,
+                'provider': m.provider,
+                'provider_name': providers[m.provider].display_name if m.provider in providers else m.provider,
+                'model_name': m.model_name,
+                'complexity': m.complexity,
+                'capabilities': list(m.capabilities),
+                'supports_structured_output': m.supports_structured_output,
+                'verified': True,
+            }
+            for m in eligible
+        ]
+    except Exception:
+        return []
+
+
 def get_capabilities() -> dict[str, Any]:
     ai = get_ai_runtime_status()
     router = _router_status()
+    verified_models = _verified_models_list()
     stages = list(get_args(WorkflowStage))
     cached_servers = _mcp_cache.get('servers') or []
     servers_by_name = {item.get('name'): item for item in cached_servers}
@@ -247,11 +275,14 @@ def get_capabilities() -> dict[str, Any]:
             for index, (key, title) in enumerate(BRIEF_SECTIONS, start=1)
         ],
         'ai': {
-            'provider': 'Google Gemini and NVIDIA NIM',
-            'configured': ai.get('gemini_configured', False) or ai.get('nvidia_configured', False),
-            'primary_model': get_primary_model(),
-            'active_model': ai.get('primary_model'),
-            'candidate_models': candidate_models(),
+            'provider': ', '.join(ai['configured_providers']) or 'Unconfigured',
+            'configured': bool(ai['configured_providers']),
+            'primary_model': ai['primary_model'],
+            'active_model': router.get('active_model') or ai.get('primary_model'),
+            'candidate_models': [ai['primary_model'], *ai['fallback_models']],
+            'verified_models': verified_models,
+            'groq_configured': ai.get('groq_configured', False),
+            'groq_verified_models': ai.get('groq_verified_models', []),
             'sdk_ready': ai.get('genai_sdk_ready', False),
             'agent_sdk_ready': ai.get('agent_sdk_ready', False),
             'router': router,
@@ -303,6 +334,7 @@ def collect_diagnostics_sync() -> dict[str, Any]:
             'MCP SDK': 'mcp',
             'LangChain MCP Adapters': 'langchain_mcp_adapters',
             'LangChain Google GenAI': 'langchain_google_genai',
+            'LangChain Groq': 'langchain_groq',
             'Gemini SDK': 'google.genai',
             'Pydantic': 'pydantic',
             'NetworkX': 'networkx',
@@ -334,11 +366,11 @@ def collect_diagnostics_sync() -> dict[str, Any]:
         'checked_at': _utc_now(),
         'database': _database_check(),
         'provider': {
-            'name': 'Google Gemini',
-            'configured': ai.get('gemini_configured') is True,
-            'primary_model': get_primary_model(),
+            'name': ', '.join(ai['configured_providers']) or 'Unconfigured',
+            'configured': bool(ai['configured_providers']),
+            'primary_model': ai['primary_model'],
             'active_model': ai.get('primary_model'),
-            'candidate_models': candidate_models(),
+            'candidate_models': [ai['primary_model'], *ai['fallback_models']],
         },
         'packages': packages,
         'mcp': mcp,
@@ -357,6 +389,11 @@ async def collect_diagnostics(force_mcp: bool = False) -> dict[str, Any]:
 async def run_model_probe(model: str | None = None) -> dict[str, Any]:
     """Execute a real, minimal inference call on Gemini or any configured router model (e.g. NVIDIA NIM)."""
     target = (model or '').strip()
+    if not target:
+        from LLM import get_router
+        candidates = await asyncio.to_thread(get_router().rank_candidates, task='discovery', require_structured=True)
+        if candidates:
+            target = candidates[0][0].model_name
     if target:
         try:
             from LLM import get_router
@@ -365,11 +402,15 @@ async def run_model_probe(model: str | None = None) -> dict[str, Any]:
             matched = next(
                 (
                     m
-                    for m in router.registry.configured_models()
+                    for m in await asyncio.to_thread(router.registry.eligible_models)
                     if m.id == target or m.model_name == target
                 ),
                 None,
             )
+            if not matched and any(m.provider == 'groq' and target in (m.id, m.model_name)
+                                   for m in router.registry.models):
+                return {'model': target, 'status': 'error', 'latency_ms': None,
+                        'error': 'This Groq model is unavailable to the configured account.'}
             if matched and matched.provider != 'gemini':
                 provider = router.registry.build_provider(matched.provider)
                 return await asyncio.to_thread(provider.probe, matched.model_name)
@@ -385,10 +426,15 @@ async def run_model_probe(model: str | None = None) -> dict[str, Any]:
 
 async def list_model_catalogue() -> dict[str, Any]:
     try:
-        models = await asyncio.to_thread(discover_available_models, True)
+        from LLM import get_router
+        registry = get_router().registry
+        verified = await asyncio.to_thread(registry.verified_configured_models)
+        models = [{'name': item.model_name, 'display_name': item.model_name,
+                   'provider': item.provider, 'input_token_limit': item.context_window,
+                   'output_token_limit': None} for item in verified]
         return {'status': 'ok', 'models': models, 'error': None}
-    except AIServiceError as exc:
-        return {'status': 'error', 'models': [], 'error': str(exc)[:300]}
+    except Exception:
+        return {'status': 'error', 'models': [], 'error': 'Unable to verify configured model catalogues.'}
 
 
 # --------------------------------------------------------------------------- #
