@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from ..resources import client_for, schema_text
 from typing import Optional, Type
 
 from pydantic import BaseModel
@@ -31,12 +32,12 @@ class OpenAICompatibleProvider(BaseProvider):
                 provider=self.name,
                 status_code=503,
             ) from exc
-        return OpenAI(
+        return client_for(self.name, self._base_url, self._api_key, lambda: OpenAI(
             api_key=self._api_key,
             base_url=self._base_url,
-            timeout=max(0.1, timeout_seconds or 25.0),
+            timeout=25.0,
             max_retries=0,
-        )
+        ))
 
     def _build_messages(self, prompt: str, system_instruction: Optional[str]) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = []
@@ -63,6 +64,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 messages=self._build_messages(prompt, system_instruction),
                 temperature=temperature,
                 max_tokens=max_output_tokens,
+                timeout=max(0.1, timeout_seconds or 25.0),
+                **({'reasoning_effort': 'low'} if self.name == 'groq' and model.startswith('openai/gpt-oss-') else {}),
             )
             latency_ms = round((time.perf_counter() - started) * 1000, 1)
             text = (completion.choices[0].message.content or '').strip()
@@ -99,8 +102,7 @@ class OpenAICompatibleProvider(BaseProvider):
         structured_mode: str = 'json_object',
     ) -> LLMResponse:
         client = self._client(timeout_seconds)
-        schema = self.openai_json_schema(response_model)
-        schema_json = json.dumps(schema, ensure_ascii=False)
+        schema_json = schema_text(response_model)
         guarded_system = (
             (system_instruction + '\n\n' if system_instruction else '')
             + 'Respond ONLY with valid JSON matching this JSON Schema:\n'
@@ -115,7 +117,7 @@ class OpenAICompatibleProvider(BaseProvider):
                     'json_schema': {
                         'name': response_model.__name__.lower(),
                         'strict': True,
-                        'schema': schema,
+                        'schema': json.loads(schema_json),
                     },
                 }
             else:
@@ -125,6 +127,8 @@ class OpenAICompatibleProvider(BaseProvider):
                 messages=self._build_messages(prompt, guarded_system),
                 temperature=temperature,
                 max_tokens=max_output_tokens,
+                timeout=max(0.1, timeout_seconds or 25.0),
+                **({'reasoning_effort': 'low'} if self.name == 'groq' and model.startswith('openai/gpt-oss-') else {}),
                 **request_options,
             )
             latency_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -174,8 +178,11 @@ class OpenAICompatibleProvider(BaseProvider):
     def list_models(self) -> list[str]:
         client = self._client()
         try:
+            if self.name == 'groq':
+                client = client.with_options(timeout=2.0, max_retries=0)
             items = client.models.list()
-            return sorted(getattr(m, 'id', '') for m in items.data if getattr(m, 'id', ''))
+            return sorted(m.id for m in items.data if getattr(m, 'id', '')
+                          and getattr(m, 'active', True) is not False)
         except Exception as exc:  # noqa: BLE001
             status, retryable = classify_provider_error(exc)
             raise ProviderError(

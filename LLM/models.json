@@ -1,5 +1,12 @@
 {
   "providers": {
+    "groq": {
+      "display_name": "Groq LPU",
+      "protocol": "openai_compatible",
+      "api_key_env": ["GROQ_API_KEY"],
+      "base_url_env": "GROQ_BASE_URL",
+      "default_base_url": "https://api.groq.com/openai/v1"
+    },
     "gemini": {
       "display_name": "Google Gemini",
       "protocol": "gemini",
@@ -40,16 +47,51 @@
       "api_key_env": ["OPENAI_API_KEY"],
       "base_url_env": "OPENAI_BASE_URL",
       "default_base_url": "https://api.openai.com/v1"
+    },
+    "vllm": {
+      "display_name": "Self-Hosted vLLM (GPU)",
+      "protocol": "openai_compatible",
+      "api_key_env": ["VLLM_API_KEY"],
+      "base_url_env": "VLLM_BASE_URL",
+      "default_base_url": "http://localhost:8000/v1",
+      "model_override_env": "VLLM_MODEL"
     }
   },
   "models": [
+    {
+      "id": "groq-fast",
+      "provider": "groq",
+      "model_name": "openai/gpt-oss-20b",
+      "capabilities": ["discovery", "general"],
+      "complexity": "medium",
+      "cost_per_1m_input": 0.05, "cost_per_1m_output": 0.20,
+      "context_window": 131072
+    },
+    {
+      "id": "groq-code",
+      "provider": "groq",
+      "model_name": "openai/gpt-oss-120b",
+      "capabilities": ["frontend", "backend", "brief", "repair", "architecture", "review"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.15, "cost_per_1m_output": 0.60,
+      "context_window": 131072
+    },
+    {
+      "id": "groq-qwen",
+      "provider": "groq",
+      "model_name": "qwen/qwen3.8-27b",
+      "capabilities": ["frontend", "backend", "brief", "repair", "architecture", "review", "discovery", "general"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.25, "cost_per_1m_output": 0.80,
+      "context_window": 131072
+    },
     {
       "id": "gemini-flash-lite",
       "provider": "gemini",
       "model_name": "gemini-3.5-flash-lite",
       "use_provider_override": false,
       "capabilities": ["discovery", "brief", "architecture", "frontend", "backend", "review", "repair", "general"],
-      "complexity": "high",
+      "complexity": "medium",
       "cost_per_1m_input": 0.05,
       "cost_per_1m_output": 0.15,
       "context_window": 1000000,
@@ -95,7 +137,7 @@
       "id": "nvidia-nemotron-ultra",
       "provider": "nvidia",
       "model_name": "nvidia/nemotron-3-ultra-550b-a55b",
-      "capabilities": ["repair", "architecture", "review", "backend"],
+      "capabilities": ["repair", "architecture", "review", "backend", "frontend"],
       "complexity": "high",
       "cost_per_1m_input": 0.35,
       "cost_per_1m_output": 1.10,
@@ -107,7 +149,7 @@
       "provider": "nvidia",
       "model_name": "nvidia/nemotron-3.5-lightning-30b-a3b",
       "capabilities": ["discovery", "brief", "architecture", "frontend", "backend", "review", "repair", "general"],
-      "complexity": "high",
+      "complexity": "medium",
       "cost_per_1m_input": 0.15,
       "cost_per_1m_output": 0.45,
       "context_window": 128000,
@@ -190,6 +232,19 @@
       "context_window": 128000,
       "supports_structured_output": true,
       "structured_output_mode": "json_schema"
+    },
+    {
+      "id": "vllm-primary",
+      "provider": "vllm",
+      "model_name": "Qwen/Qwen2.5-Coder-32B-Instruct",
+      "use_provider_override": true,
+      "capabilities": ["discovery", "brief", "architecture", "frontend", "backend", "review", "repair", "general"],
+      "complexity": "high",
+      "cost_per_1m_input": 0.0,
+      "cost_per_1m_output": 0.0,
+      "context_window": 65536,
+      "supports_structured_output": true,
+      "structured_output_mode": "json_object"
     }
   ]
 }

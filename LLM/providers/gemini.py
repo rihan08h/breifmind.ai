@@ -1,7 +1,9 @@
 """Native Google Gemini provider using google-genai."""
 from __future__ import annotations
 
+import json
 import time
+from ..resources import client_for, schema_text
 from typing import Optional, Type
 
 from pydantic import BaseModel
@@ -32,13 +34,13 @@ class GeminiProvider(BaseProvider):
                 status_code=503,
             ) from exc
         timeout_ms = int(max(0.1, timeout_seconds or 25.0) * 1000)
-        return genai.Client(
+        return client_for(self.name, '', self._api_key, lambda: genai.Client(
             api_key=self._api_key,
             http_options=types.HttpOptions(
                 timeout=timeout_ms,
                 retry_options=types.HttpRetryOptions(attempts=1),
             ),
-        )
+        ))
 
     def list_models(self) -> list[str]:
         client = self._client()
@@ -78,6 +80,7 @@ class GeminiProvider(BaseProvider):
         started = time.perf_counter()
         try:
             config = types.GenerateContentConfig(
+                http_options=types.HttpOptions(timeout=int(1000 * max(0.1, timeout_seconds or 25.0))),
                 temperature=temperature,
                 max_output_tokens=max_output_tokens,
                 system_instruction=system_instruction,
@@ -126,10 +129,11 @@ class GeminiProvider(BaseProvider):
         started = time.perf_counter()
         try:
             config = types.GenerateContentConfig(
+                http_options=types.HttpOptions(timeout=int(1000 * max(0.1, timeout_seconds or 25.0))),
                 temperature=temperature,
                 max_output_tokens=max_output_tokens,
                 response_mime_type='application/json',
-                response_json_schema=response_model.model_json_schema(),
+                response_json_schema=json.loads(schema_text(response_model, native=True)),
                 system_instruction=system_instruction,
             )
             response = client.models.generate_content(
