@@ -46,13 +46,21 @@ class HealthTracker:
         st.circuit_open_until = 0.0
         st.last_error = None
 
-    def record_failure(self, model_id: str, error: str) -> None:
+    def record_failure(
+        self,
+        model_id: str,
+        error: str,
+        *,
+        open_immediately: bool = False,
+        cooldown_seconds: Optional[float] = None,
+    ) -> None:
         st = self._state(model_id)
         st.consecutive_failures += 1
         st.total_failures += 1
         st.last_error = error[:240]
-        if st.consecutive_failures >= self.failure_threshold:
-            st.circuit_open_until = time.time() + self.cooldown_seconds
+        if open_immediately or st.consecutive_failures >= self.failure_threshold:
+            cooldown = self.cooldown_seconds if cooldown_seconds is None else cooldown_seconds
+            st.circuit_open_until = max(st.circuit_open_until, time.time() + cooldown)
 
     def is_available(self, model_id: str) -> bool:
         return self._state(model_id).is_available()

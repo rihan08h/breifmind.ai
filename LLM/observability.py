@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -37,15 +38,37 @@ def trace_llm_call(
     """Wrap an LLM call in a LangSmith trace context when tracing is enabled."""
     status = langsmith_status()
     trace_bag: dict[str, Any] = {'traced': False, 'metadata': metadata or {}}
+    trace_cm = None
     if status['sdk_installed'] and status['tracing_enabled']:
         try:
             from langsmith import trace
 
-            with trace(name=name, run_type='llm', inputs=inputs or {}, metadata=metadata or {}) as run:
-                trace_bag['traced'] = True
-                trace_bag['run'] = run
-                yield trace_bag
-                return
+            trace_cm = trace(
+                name=name,
+                run_type='llm',
+                inputs=inputs or {},
+                metadata=metadata or {},
+            )
+            run = trace_cm.__enter__()
+            trace_bag['traced'] = True
+            trace_bag['run'] = run
         except Exception:
+            trace_cm = None
+            trace_bag['traced'] = False
+
+    if trace_cm is None:
+        yield trace_bag
+        return
+
+    exc_info: tuple[Any, Any, Any] = (None, None, None)
+    try:
+        yield trace_bag
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        try:
+            trace_cm.__exit__(*exc_info)
+        except Exception:
+            # Never mask the caller's exception or break LLM failover due to telemetry failures.
             pass
-    yield trace_bag

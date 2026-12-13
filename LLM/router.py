@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import random
+import threading
+from functools import lru_cache
 import time
 from typing import Any, Callable, Optional, Type
 
@@ -21,14 +24,14 @@ from .registry import ModelRegistry, ModelSpec
 
 _COMPLEXITY_RANK = {'low': 1, 'medium': 2, 'high': 3}
 _TASK_OUTPUT_TOKEN_BUDGETS = {
-    'discovery': 3072,
+    'discovery': 4096,
     'clarification': 3072,
     'brief': 8192,
-    'coding': 6144,
-    'debugging': 4096,
-    'repair': 4096,
-    'frontend': 6144,
-    'backend': 6144,
+    'coding': 16384,
+    'debugging': 8192,
+    'repair': 8192,
+    'frontend': 16384,
+    'backend': 16384,
 }
 _TASK_CAPABILITY_ALIASES = {
     'clarification': 'discovery',
@@ -47,14 +50,16 @@ class ModelRouter:
         *,
         verify_model_catalog: bool = False,
         max_retries_per_model: int = 0,
-        request_timeout_seconds: float = 30.0,
+        request_timeout_seconds: Optional[float] = None,
         allowed_providers: Optional[set[str]] = None,
     ):
         self.registry = registry or ModelRegistry()
         self.health = health or HealthTracker()
         self.verify_model_catalog = verify_model_catalog
         self.max_retries_per_model = max(0, min(max_retries_per_model, 3))
-        self.request_timeout_seconds = max(1.0, min(request_timeout_seconds, 30.0))
+        default_timeout = float(os.getenv('LLM_REQUEST_TIMEOUT_SECONDS', '45.0'))
+        resolved_timeout = default_timeout if request_timeout_seconds is None else request_timeout_seconds
+        self.request_timeout_seconds = max(1.0, min(resolved_timeout, 90.0))
         self.allowed_providers = allowed_providers
         self._active_model: Optional[str] = None
 
@@ -80,10 +85,40 @@ class ModelRouter:
             retryable=retryable,
         )
 
-    def _configured_models(self) -> list[ModelSpec]:
-        if self.verify_model_catalog:
+    def _configured_models(self, cached_only=False) -> list[ModelSpec]:
+        if self.verify_model_catalog and not cached_only:
             return self.registry.verified_configured_models()
-        return self.registry.configured_models()
+        return self.registry.eligible_models(allowed=self.allowed_providers, cached_only=cached_only)
+
+    def _record_failure(self, spec, error):
+        detail_lower = str(error).lower()
+        if spec.provider == 'groq' and error.status_code in (403, 404):
+            # Listing is not proof of inference permission. Avoid retrying
+            # this model until the next refresh.
+            self.registry.exclude_model(spec)
+            error.retryable = False
+            self.health.record_failure(spec.id, str(error))
+            return
+
+        # Quota/TPM 429s and overloaded 503 queues do not recover in 1-2s;
+        # fail over immediately and cool down this endpoint so subsequent turns skip it.
+        is_quota_429 = error.status_code == 429 or any(
+            marker in detail_lower
+            for marker in ('rate limit', 'tokens per minute', 'tpm', 'resource_exhausted', 'quota')
+        )
+        is_queue_503 = error.status_code == 503 and any(
+            marker in detail_lower for marker in ('overloaded', 'max_wait_ms', 'queue')
+        )
+        is_degraded_400 = 'degraded function' in detail_lower
+
+        if is_degraded_400:
+            error.retryable = False
+            self.health.record_failure(spec.id, str(error), open_immediately=True, cooldown_seconds=120.0)
+        elif is_quota_429 or is_queue_503:
+            error.retryable = False
+            self.health.record_failure(spec.id, str(error), open_immediately=True, cooldown_seconds=45.0)
+        else:
+            self.health.record_failure(spec.id, str(error))
 
     def rank_candidates(
         self,
@@ -93,8 +128,9 @@ class ModelRouter:
         require_structured: bool = False,
         prefer_low_cost: bool = False,
         preferred_model_id: Optional[str] = None,
+        cached_only: bool = False,
     ) -> list[tuple[ModelSpec, float]]:
-        configured = self._configured_models()
+        configured = self._configured_models(cached_only)
         if self.allowed_providers is not None:
             configured = [
                 model for model in configured if model.provider in self.allowed_providers
@@ -112,10 +148,23 @@ class ModelRouter:
             if require_structured and not spec.supports_structured_output:
                 continue
 
+            # Never route app generation or repairs to a lightweight classifier.
+            if spec.id == 'groq-fast' and task not in ('discovery', 'clarification', 'general'):
+                continue
             score = 0.0
-            # Explicit preference bonus
-            if preferred_model_id and preferred_model_id in (spec.id, spec.model_name):
+            if spec.provider == 'groq' and capability_task in spec.capabilities:
+                score += 12.0
+            # Explicit preference bonus (ignore 'auto' sentinel)
+            clean_pref = (preferred_model_id or '').strip()
+            if clean_pref and clean_pref.lower() != 'auto' and clean_pref in (
+                spec.id,
+                spec.model_name,
+                f'{spec.provider}:{spec.model_name}',
+            ):
                 score += 50.0
+            elif spec.use_provider_override:
+                # Honor the primary configured provider override (e.g. GEMINI_MODEL) ahead of lite fallbacks
+                score += 6.0
 
             # Capability match
             if capability_task in spec.capabilities:
@@ -201,7 +250,7 @@ class ModelRouter:
                         return response
                     except Exception as exc:  # noqa: BLE001
                         error = self._provider_error(exc, spec)
-                        self.health.record_failure(spec.id, str(error))
+                        self._record_failure(spec, error)
                         last_error = error
                         if not error.retryable or attempt >= retry_limit:
                             break
@@ -248,8 +297,11 @@ class ModelRouter:
         max_output_tokens: int,
         max_retries: Optional[int],
     ) -> LLMResponse:
-        # Allow two full attempts for an interview answer within the browser's 120 s timeout.
-        total_budget = self.request_timeout_seconds * (2 if task == 'clarification' else 1)
+        # Allow generous time across cross-provider fallbacks within the browser's 120s timeout
+        # (90s total -> ~30s per model across 3 providers instead of starving each model at 10s).
+        total_budget = self.request_timeout_seconds * (
+            2 if task in ('discovery', 'clarification', 'brief') else 1
+        )
         deadline = time.monotonic() + total_budget
         last_provider_error: Optional[ProviderError] = None
         last_validation_error: Optional[StructuredOutputError] = None
@@ -305,7 +357,11 @@ class ModelRouter:
             # Reserve time for up to two further endpoints. A fast rejection
             # returns the unused budget to the remaining candidates.
             slots = min(3, len(selected) - candidate_index)
-            model_deadline = now + (deadline - now) / slots
+            # Give discovery a useful primary window while retaining failover.
+            fraction = 1 / slots
+            if task in ('discovery', 'coding') and candidate_index == 0 and slots > 1:
+                fraction = 0.65
+            model_deadline = now + (deadline - now) * fraction
             model_validation_error = None
             try:
                 provider = self.registry.build_provider(spec.provider)
@@ -362,6 +418,12 @@ class ModelRouter:
                                 response.latency_ms or (time.perf_counter() - started) * 1000,
                             )
                             self._active_model = f'{spec.provider}:{spec.model_name}'
+                            if candidate_index > 0 and selected:
+                                primary_spec = selected[0][0]
+                                response.raw_meta = {
+                                    **(response.raw_meta or {}),
+                                    'fallback_from': f'{primary_spec.provider}:{primary_spec.model_name}',
+                                }
                             return response
                         except StructuredOutputError as exc:
                             # The provider responded; do not count schema mistakes as outages.
@@ -375,7 +437,7 @@ class ModelRouter:
                             break
                         except Exception as exc:  # noqa: BLE001
                             error = self._provider_error(exc, spec)
-                            self.health.record_failure(spec.id, str(error))
+                            self._record_failure(spec, error)
                             last_provider_error = error
                             if not error.retryable or attempt >= retry_limit:
                                 break
@@ -544,53 +606,60 @@ class ModelRouter:
                 status_code=503,
             )
 
-        # Give each coding-agent turn enough budget (45s) to emit full source files without premature 8s cutoffs,
-        # and cap failover chain to the top 3 healthy candidates so total turn time stays well under the 170s cap.
-        top_candidates = candidates[:3]
-        model_attempt_timeout = max(35.0, min(55.0, self.request_timeout_seconds * 1.8))
-        coding_token_budget = max(8192, _TASK_OUTPUT_TOKEN_BUDGETS.get(task, 8192))
+        # Give each coding-agent turn enough budget (up to 90s per model) to emit complete,
+        # production-quality source files without premature 30s cutoffs, while keeping up to
+        # 6 fallback candidates so fast healthy models are always reachable if a provider hits 429/503.
+        top_candidates = candidates[:6]
+        model_attempt_timeout = max(60.0, min(90.0, self.request_timeout_seconds * 2.0))
+        coding_token_budget = max(16384, _TASK_OUTPUT_TOKEN_BUDGETS.get(task, 16384))
         model_runnables = []
         model_usage: dict[str, str] = {}
-        creation_errors: list[ProviderError] = []
-        for model_spec, _score in top_candidates:
-            provider_spec = self.registry.providers[model_spec.provider]
-            try:
-                api_key = provider_spec.resolve_api_key()
-                if provider_spec.protocol == 'gemini':
+        def factory(spec):
+            # Each graph owns its bindings. Construct a fallback only on first use.
+            lock = threading.Lock()
+
+            @lru_cache(maxsize=1)
+            def bind():
+                provider = self.registry.providers[spec.provider]
+                api_key = provider.resolve_api_key()
+                if not api_key:
+                    raise ProviderError('Provider is no longer configured.', status_code=503)
+                options = dict(model=spec.model_name, temperature=temperature,
+                               timeout=model_attempt_timeout, max_retries=0)
+                endpoint = provider.resolve_base_url().rstrip('/')
+                if spec.provider == 'groq' and endpoint.endswith('/openai/v1'):
+                    from langchain_groq import ChatGroq
+
+                    if spec.model_name.startswith('openai/gpt-oss-'):
+                        options['reasoning_effort'] = 'low'
+                    # The native Groq SDK appends /openai/v1 itself.
+                    chat = ChatGroq(api_key=api_key, base_url=endpoint.removesuffix('/openai/v1'),
+                                    max_tokens=coding_token_budget, **options)
+                elif provider.protocol == 'gemini':
                     from langchain_google_genai import ChatGoogleGenerativeAI
 
-                    chat_model = ChatGoogleGenerativeAI(
-                        model=model_spec.model_name,
-                        google_api_key=api_key,
-                        temperature=temperature,
-                        timeout=model_attempt_timeout,
-                        max_output_tokens=coding_token_budget,
-                        max_retries=0,
-                    )
+                    chat = ChatGoogleGenerativeAI(google_api_key=api_key,
+                                                 max_output_tokens=coding_token_budget, **options)
                 else:
                     from langchain_openai import ChatOpenAI
 
-                    chat_model = ChatOpenAI(
-                        model=model_spec.model_name,
-                        api_key=api_key,
-                        base_url=provider_spec.resolve_base_url(),
-                        temperature=temperature,
-                        timeout=model_attempt_timeout,
-                        max_tokens=coding_token_budget,
-                        max_retries=0,
-                    )
-                bound_model = chat_model.bind_tools(tools)
-            except Exception as exc:  # noqa: BLE001
-                error = self._provider_error(exc, model_spec)
-                self.health.record_failure(model_spec.id, str(error))
-                creation_errors.append(error)
-                continue
+                    chat = ChatOpenAI(api_key=api_key, base_url=provider.resolve_base_url(),
+                                      max_tokens=coding_token_budget, **options)
+                return chat.bind_tools(tools)
+
+            def resolve():
+                with lock:
+                    return bind()
+            return resolve
+
+        for model_spec, _score in top_candidates:
+            resolve_model = factory(model_spec)
 
             async def invoke_async(
                 messages: Any,
                 config: Any = None,
                 *,
-                model: Any = bound_model,
+                get_model: Any = resolve_model,
                 spec: ModelSpec = model_spec,
             ) -> Any:
                 if not self.health.is_available(spec.id):
@@ -612,6 +681,7 @@ class ModelRouter:
                             },
                             inputs={'task': task},
                         ):
+                            model = await asyncio.to_thread(get_model)
                             call = model.ainvoke(messages, config=config) if config else model.ainvoke(messages)
                             result = await asyncio.wait_for(
                                 call,
@@ -623,10 +693,14 @@ class ModelRouter:
                         )
                         self._active_model = f'{spec.provider}:{spec.model_name}'
                         model_usage['model_used'] = f'{spec.provider}:{spec.model_name}'
+                        if top_candidates and spec.id != top_candidates[0][0].id:
+                            model_usage['fallback_from'] = (
+                                f'{top_candidates[0][0].provider}:{top_candidates[0][0].model_name}'
+                            )
                         return result
                     except Exception as exc:  # noqa: BLE001
                         error = self._provider_error(exc, spec)
-                        self.health.record_failure(spec.id, str(error))
+                        self._record_failure(spec, error)
                         if not error.retryable or attempt >= self.max_retries_per_model:
                             raise error from exc
                         await asyncio.sleep(self._backoff_delay(attempt))
@@ -635,7 +709,7 @@ class ModelRouter:
                 messages: Any,
                 config: Any = None,
                 *,
-                model: Any = bound_model,
+                get_model: Any = resolve_model,
                 spec: ModelSpec = model_spec,
             ) -> Any:
                 if not self.health.is_available(spec.id):
@@ -657,6 +731,7 @@ class ModelRouter:
                             },
                             inputs={'task': task},
                         ):
+                            model = get_model()
                             result = (
                                 model.invoke(messages, config=config)
                                 if config
@@ -668,10 +743,14 @@ class ModelRouter:
                         )
                         self._active_model = f'{spec.provider}:{spec.model_name}'
                         model_usage['model_used'] = f'{spec.provider}:{spec.model_name}'
+                        if top_candidates and spec.id != top_candidates[0][0].id:
+                            model_usage['fallback_from'] = (
+                                f'{top_candidates[0][0].provider}:{top_candidates[0][0].model_name}'
+                            )
                         return result
                     except Exception as exc:  # noqa: BLE001
                         error = self._provider_error(exc, spec)
-                        self.health.record_failure(spec.id, str(error))
+                        self._record_failure(spec, error)
                         if not error.retryable or attempt >= self.max_retries_per_model:
                             raise error from exc
                         time.sleep(self._backoff_delay(attempt))
@@ -686,8 +765,6 @@ class ModelRouter:
 
         if not model_runnables:
             message = 'No compatible LangGraph provider model could be initialized.'
-            if creation_errors:
-                message += f' {creation_errors[-1]}'
             raise ProviderError(message, status_code=503)
 
         route = model_runnables[0]
@@ -700,6 +777,8 @@ class ModelRouter:
         def invoke_route(messages: Any, config: Any = None) -> Any:
             return route.invoke(messages, config=config) if config else route.invoke(messages)
 
+        route_timeout = min(270.0, model_attempt_timeout * max(1, len(model_runnables)) + 10.0)
+
         async def invoke_route_async(messages: Any, config: Any = None) -> Any:
             invoke = (
                 route.ainvoke(messages, config=config)
@@ -708,7 +787,7 @@ class ModelRouter:
             )
             return await asyncio.wait_for(
                 invoke,
-                timeout=self.request_timeout_seconds,
+                timeout=route_timeout,
             )
 
         return (
@@ -729,10 +808,13 @@ class ModelRouter:
 
 
 _DEFAULT_ROUTER: Optional[ModelRouter] = None
+_ROUTER_LOCK = threading.Lock()
 
 
 def get_router() -> ModelRouter:
     global _DEFAULT_ROUTER
     if _DEFAULT_ROUTER is None:
-        _DEFAULT_ROUTER = ModelRouter()
+        with _ROUTER_LOCK:
+            if _DEFAULT_ROUTER is None:
+                _DEFAULT_ROUTER = ModelRouter()
     return _DEFAULT_ROUTER
