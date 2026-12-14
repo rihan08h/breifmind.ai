@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Cpu,
@@ -15,7 +15,12 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import BuildTerminal from '../components/BuildTerminal';
-import { getAgentProjectZipUrl, probeMcpServersRemote } from '../services/api';
+import {
+  deleteTerminalSessionRemote,
+  getAgentProjectZipUrl,
+  listTerminalSessionsRemote,
+  probeMcpServersRemote,
+} from '../services/api';
 
 const TABS = [
   { id: 'problems', label: 'PROBLEMS', icon: AlertTriangle },
@@ -24,8 +29,9 @@ const TABS = [
   { id: 'mcp', label: 'MCP ACTIVITY', icon: Cpu },
 ];
 
-export default function BottomPanel() {
+export default function BottomPanel({ hidden = false }) {
   const activeProjectId = useAppStore((s) => s.activeProjectId);
+  const currentUserId = useAppStore((s) => s.currentUser?.id || null);
   const intelligenceByProject = useAppStore((s) => s.intelligenceByProject);
   const capabilities = useAppStore((s) => s.capabilities);
   const loadCapabilities = useAppStore((s) => s.loadCapabilities);
@@ -36,30 +42,143 @@ export default function BottomPanel() {
   const [terminals, setTerminals] = useState([]);
   const [activeTermId, setActiveTermId] = useState(null);
   const [nextTermNum, setNextTermNum] = useState(2);
+  const [userClosedAllByBuild, setUserClosedAllByBuild] = useState({});
+  const [hydratedBuilds, setHydratedBuilds] = useState({});
+  const serverSessionMapRef = useRef({});
+  const prevUserRef = useRef(currentUserId);
+  const prevNonceRef = useRef(wb.terminalSessionNonce);
 
+  // Clicking "Terminal -> New Terminal Session" in TopMenuBar adds ONE new tab
+  // without remounting or disconnecting existing live tabs.
+  useEffect(() => {
+    if (wb.terminalSessionNonce !== prevNonceRef.current) {
+      prevNonceRef.current = wb.terminalSessionNonce;
+      if (wb.activeBuildId) {
+        const num = nextTermNum;
+        setNextTermNum((n) => n + 1);
+        const terminal = {
+          id: `${wb.activeBuildId}:${num}`,
+          name: `bash ${num}`,
+          buildId: wb.activeBuildId,
+          forceNew: true,
+        };
+        setUserClosedAllByBuild((prev) => ({ ...prev, [wb.activeBuildId]: false }));
+        setTerminals((prev) => [...prev, terminal]);
+        setActiveTermId(terminal.id);
+      }
+    }
+  }, [wb.terminalSessionNonce, wb.activeBuildId, nextTermNum]);
+
+  // Isolate and clear terminal tabs on account switch or logout
+  useEffect(() => {
+    if (prevUserRef.current !== currentUserId) {
+      prevUserRef.current = currentUserId;
+      serverSessionMapRef.current = {};
+      setTerminals([]);
+      setActiveTermId(null);
+      setUserClosedAllByBuild({});
+      setHydratedBuilds({});
+    }
+  }, [currentUserId]);
+
+  // Restore existing server sessions first, and ONLY auto-allocate a terminal when
+  // the user opens the terminal panel on a workspace that actually has generated files
+  // (lazy E2B allocation: empty projects, greetings, and clarification never spawn VMs).
   useEffect(() => {
     const buildId = wb.activeBuildId;
-    if (!buildId) return;
+    if (!buildId || hidden || wb.activeBottomTab !== 'terminal') return;
+    if (userClosedAllByBuild[buildId]) return;
 
-    const existing = terminals.find((term) => term.buildId === buildId);
-    const id = existing?.id || `${buildId}:1`;
-    setTerminals((current) =>
-      current.some((term) => term.buildId === buildId)
-        ? current
-        : [...current, { id, name: 'bash 1', buildId }]
-    );
-    setActiveTermId(id);
-  }, [wb.activeBuildId]);
+    let cancelled = false;
+    (async () => {
+      let existingServerSessions = [];
+      if (!hydratedBuilds[buildId]) {
+        try {
+          const data = await listTerminalSessionsRemote(buildId);
+          existingServerSessions = Array.isArray(data?.sessions) ? data.sessions : [];
+        } catch {
+          existingServerSessions = [];
+        }
+        if (cancelled) return;
+        setHydratedBuilds((prev) => ({ ...prev, [buildId]: true }));
+      }
+
+      setTerminals((current) => {
+        const buildTerms = current.filter((term) => term.buildId === buildId);
+        if (buildTerms.length > 0) {
+          setActiveTermId((prev) =>
+            buildTerms.some((t) => t.id === prev) ? prev : buildTerms[0].id
+          );
+          return current;
+        }
+        if (existingServerSessions.length > 0) {
+          const restored = existingServerSessions.map((sess, idx) => {
+            const tabId = `${buildId}:s-${sess.session_id.slice(-8)}`;
+            serverSessionMapRef.current[tabId] = sess.session_id;
+            return {
+              id: tabId,
+              name: `bash ${idx + 1}`,
+              buildId,
+              initialSessionId: sess.session_id,
+              forceNew: false,
+            };
+          });
+          setActiveTermId(restored[0].id);
+          return [...current, ...restored];
+        }
+        // Lazy guard: do not auto-create an E2B VM for an empty workspace before code exists.
+        if (wb.buildFiles.length === 0) {
+          return current;
+        }
+        const id = `${buildId}:1`;
+        setActiveTermId(id);
+        return [...current, { id, name: 'bash 1', buildId, forceNew: false }];
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    wb.activeBuildId,
+    wb.activeBottomTab,
+    wb.buildFiles.length,
+    hidden,
+    userClosedAllByBuild,
+    hydratedBuilds,
+  ]);
+
+  // If the IDE triggers a Run command while all tabs were closed, open one tab automatically.
+  useEffect(() => {
+    const buildId = wb.activeBuildId;
+    if (!buildId || !wb.pendingTerminalCommand?.command) return;
+    setUserClosedAllByBuild((prev) => ({ ...prev, [buildId]: false }));
+    setTerminals((current) => {
+      if (current.some((term) => term.buildId === buildId)) return current;
+      const id = `${buildId}:${nextTermNum}`;
+      setNextTermNum((n) => n + 1);
+      setActiveTermId(id);
+      return [...current, { id, name: `bash ${nextTermNum}`, buildId }];
+    });
+  }, [wb.pendingTerminalCommand, wb.activeBuildId, nextTermNum]);
+
+  const handleSessionBound = useCallback((tabId, serverSessionId) => {
+    serverSessionMapRef.current[tabId] = serverSessionId;
+  }, []);
 
   const handleAddTerminal = () => {
-    if (!wb.activeBuildId) return;
-    const id = nextTermNum;
+    const buildId = wb.activeBuildId;
+    if (!buildId) return;
+    const hasExisting = terminals.some((term) => term.buildId === buildId);
+    const num = nextTermNum;
     setNextTermNum((n) => n + 1);
     const terminal = {
-      id: `${wb.activeBuildId}:${id}`,
-      name: `bash ${id}`,
-      buildId: wb.activeBuildId,
+      id: `${buildId}:${num}`,
+      name: `bash ${num}`,
+      buildId,
+      forceNew: hasExisting,
     };
+    setUserClosedAllByBuild((prev) => ({ ...prev, [buildId]: false }));
     setTerminals((prev) => [...prev, terminal]);
     setActiveTermId(terminal.id);
     wb.setActiveBottomTab('terminal');
@@ -68,22 +187,28 @@ export default function BottomPanel() {
   const handleCloseTerminal = (id) => {
     const closing = terminals.find((term) => term.id === id);
     if (!closing) return;
-    const remaining = terminals.filter((term) => term.id !== id);
-    const sameBuild = remaining.filter((term) => term.buildId === closing.buildId);
 
-    if (sameBuild.length === 0) {
-      const fresh = {
-        id: `${closing.buildId}:${nextTermNum}`,
-        name: `bash ${nextTermNum}`,
-        buildId: closing.buildId,
-      };
-      setNextTermNum((n) => n + 1);
-      setTerminals([...remaining, fresh]);
-      setActiveTermId(fresh.id);
-      return;
+    // Explicitly terminate the backend persistent session when the user clicks Kill
+    const serverSessionId = serverSessionMapRef.current[id] || closing.initialSessionId;
+    if (serverSessionId) {
+      delete serverSessionMapRef.current[id];
+      deleteTerminalSessionRemote(closing.buildId, serverSessionId).catch(() => null);
+    }
+    try {
+      sessionStorage.removeItem(`briefmind_term_sid_${closing.buildId}_${id}`);
+    } catch {
+      // ignore storage error
     }
 
+    const remaining = terminals.filter((term) => term.id !== id);
+    const sameBuild = remaining.filter((term) => term.buildId === closing.buildId);
     setTerminals(remaining);
+    if (sameBuild.length === 0) {
+      // Closing the last tab never spawns an unwanted replacement sandbox/VM.
+      setUserClosedAllByBuild((prev) => ({ ...prev, [closing.buildId]: true }));
+      if (activeTermId === id) setActiveTermId(null);
+      return;
+    }
     if (activeTermId === id) {
       setActiveTermId(sameBuild[sameBuild.length - 1].id);
     }
@@ -94,14 +219,10 @@ export default function BottomPanel() {
   const cycles = intel?.graph?.cycles || [];
   const problemCount = blockers.length + cycles.length;
   const mcpServers = capabilities?.mcp_servers || [];
-  const currentTerminals = terminals.filter(
-    (term) => term.buildId === wb.activeBuildId
-  );
-  const visibleActiveTermId = currentTerminals.some(
-    (term) => term.id === activeTermId
-  )
+  const currentTerminals = terminals.filter((term) => term.buildId === wb.activeBuildId);
+  const visibleActiveTermId = currentTerminals.some((term) => term.id === activeTermId)
     ? activeTermId
-    : currentTerminals[0]?.id;
+    : currentTerminals[0]?.id || null;
 
   const handleProbeMcp = async () => {
     setProbingMcp(true);
@@ -116,7 +237,9 @@ export default function BottomPanel() {
   return (
     <section
       style={{ height: maximized ? '55%' : `${wb.terminalHeight}px` }}
-      className="flex shrink-0 flex-col border-t border-[var(--bm-border)] bg-[var(--bm-terminal)] text-[13.5px]"
+      className={`${
+        hidden ? 'hidden' : 'flex'
+      } shrink-0 flex-col border-t border-[var(--bm-border)] bg-[var(--bm-terminal)] text-[13.5px]`}
     >
       {/* Panel Header */}
       <div className="flex h-[38px] shrink-0 items-center justify-between border-b border-[var(--bm-border)] bg-[var(--bm-panel)] px-3.5">
@@ -147,15 +270,25 @@ export default function BottomPanel() {
 
         <div className="flex items-center gap-1.5">
           {wb.activeBottomTab === 'terminal' && wb.activeBuildId && (
-            <button
-              type="button"
-              onClick={handleAddTerminal}
-              title="New Terminal"
-              className="flex items-center gap-1.5 rounded-[6px] px-2 py-1 text-[12.5px] font-medium text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
-            >
-              <Plus className="h-4 w-4" />
-              <span className="hidden sm:inline">New Terminal</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => wb.setManageTerminalsOpen(true)}
+                title="Manage active and detached terminal sessions across workspaces"
+                className="flex items-center gap-1.5 rounded-[6px] px-2 py-1 text-[12px] font-medium text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
+              >
+                <span className="hidden sm:inline">Manage Sessions</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleAddTerminal}
+                title="New Terminal"
+                className="flex items-center gap-1.5 rounded-[6px] px-2 py-1 text-[12.5px] font-medium text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
+              >
+                <Plus className="h-4 w-4" />
+                <span className="hidden sm:inline">New Terminal</span>
+              </button>
+            </>
           )}
           {wb.activeBottomTab === 'output' && wb.activeBuildId && (
             <a
@@ -183,16 +316,12 @@ export default function BottomPanel() {
             title={maximized ? 'Restore height' : 'Maximize panel'}
             className="rounded-[6px] p-1.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
           >
-            {maximized ? (
-              <Minimize2 className="h-4 w-4" />
-            ) : (
-              <Maximize2 className="h-4 w-4" />
-            )}
+            {maximized ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
           </button>
           <button
             type="button"
             onClick={() => wb.toggleTerminal()}
-            title="Hide panel"
+            title="Hide panel (keeps live shells running)"
             className="rounded-[6px] p-1.5 text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
           >
             <X className="h-4 w-4" />
@@ -200,74 +329,89 @@ export default function BottomPanel() {
         </div>
       </div>
 
-      {/* Multiple Terminals stay mounted so switching terminals or tabs never kills running servers */}
+      {/* Terminals stay mounted via stable tab IDs so hiding/switching never kills live PTYs */}
       <div
         className={`min-h-0 flex-1 ${
           wb.activeBottomTab === 'terminal' ? 'flex' : 'hidden'
         }`}
       >
-        <>
-          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-            {terminals.map((term) => {
-              const isActive =
-                term.buildId === wb.activeBuildId &&
-                term.id === visibleActiveTermId;
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {/* Mount ONLY current build's terminals: hiding the bottom panel preserves live PTYs,
+              while switching projects detaches previous project sockets cleanly without accumulating active VMs. */}
+          {currentTerminals.map((term) => {
+            const isActive = term.id === visibleActiveTermId;
+            return (
+              <div
+                key={term.id}
+                className={isActive ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
+              >
+                <BuildTerminal
+                  buildId={term.buildId}
+                  tabId={term.id}
+                  initialSessionId={term.initialSessionId || null}
+                  forceNew={Boolean(term.forceNew)}
+                  fullHeight
+                  isActive={isActive}
+                  isVisible={!hidden && wb.activeBottomTab === 'terminal'}
+                  onSessionBound={handleSessionBound}
+                />
+              </div>
+            );
+          })}
+          {!wb.activeBuildId && (
+            <div className="flex flex-1 items-center justify-center p-5 text-[13.5px] text-[var(--bm-text-muted)]">
+              Select or create a project to initialize a scoped workspace terminal.
+            </div>
+          )}
+          {wb.activeBuildId && currentTerminals.length === 0 && (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-5 text-[13.5px] text-[var(--bm-text-muted)]">
+              <span>No active terminal sessions in this workspace.</span>
+              <button
+                type="button"
+                onClick={handleAddTerminal}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bm-accent)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:bg-[var(--bm-accent-hover)]"
+              >
+                <Plus className="h-4 w-4" />
+                Open Terminal
+              </button>
+            </div>
+          )}
+        </div>
+
+        {wb.activeBuildId && currentTerminals.length > 0 && (
+          <aside className="flex w-40 shrink-0 flex-col border-l border-[var(--bm-border)] bg-[var(--bm-sidebar)] p-1.5 text-[13px]">
+            {currentTerminals.map((term) => {
+              const active = term.id === visibleActiveTermId;
               return (
                 <div
-                  key={`${term.id}-${wb.terminalSessionNonce}`}
-                  className={
-                    isActive ? 'flex min-h-0 flex-1 flex-col' : 'hidden'
-                  }
+                  key={term.id}
+                  onClick={() => setActiveTermId(term.id)}
+                  className={`group flex cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 transition-colors ${
+                    active
+                      ? 'bg-[var(--bm-active-row)] font-medium text-[var(--bm-text-bright)]'
+                      : 'text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]'
+                  }`}
                 >
-                  <BuildTerminal
-                    buildId={term.buildId}
-                    fullHeight
-                    isActive={isActive}
-                  />
+                  <span className="flex items-center gap-2 truncate">
+                    <Terminal className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{term.name}</span>
+                  </span>
+                  <button
+                    type="button"
+                    title="Kill terminal session"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCloseTerminal(term.id);
+                    }}
+                    className="hidden rounded p-0.5 text-[var(--bm-text-muted)] hover:text-rose-400 group-hover:inline-flex"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               );
             })}
-            {!wb.activeBuildId && (
-              <div className="flex flex-1 items-center justify-center p-5 text-[13.5px] text-[var(--bm-text-muted)]">
-                Select or create a project to initialize a scoped workspace terminal.
-              </div>
-            )}
-          </div>
-          {wb.activeBuildId && currentTerminals.length > 0 && (
-            <aside className="flex w-40 shrink-0 flex-col border-l border-[var(--bm-border)] bg-[var(--bm-sidebar)] p-1.5 text-[13px]">
-              {currentTerminals.map((term) => {
-                const active = term.id === visibleActiveTermId;
-                return (
-                  <div
-                    key={term.id}
-                    onClick={() => setActiveTermId(term.id)}
-                    className={`group flex cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 transition-colors ${
-                      active
-                        ? 'bg-[var(--bm-active-row)] font-medium text-[var(--bm-text-bright)]'
-                        : 'text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 truncate">
-                      <Terminal className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">{term.name}</span>
-                    </span>
-                    <button
-                      type="button"
-                      title="Kill terminal"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleCloseTerminal(term.id);
-                      }}
-                      className="hidden rounded p-0.5 text-[var(--bm-text-muted)] hover:text-rose-400 group-hover:inline-flex"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                );
-              })}
-            </aside>
-          )}
-        </>
+          </aside>
+        )}
       </div>
 
       {/* Output & Pipeline Logs */}
