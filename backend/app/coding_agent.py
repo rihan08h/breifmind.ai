@@ -344,12 +344,24 @@ class AgentWorkspace:
                 shutil.rmtree(target)
                 if self.persist:
                     self.sync_to_database(replace=True)
+                try:
+                    from .terminal_manager import terminal_manager
+
+                    terminal_manager.notify_local_workspace_bulk_sync(self.project_id, self.root)
+                except Exception:
+                    pass
                 return {'deleted': path}
             if not target.is_file():
                 return {'error': 'File does not exist.'}
             target.unlink()
             if self.persist:
                 self.sync_to_database(replace=True)
+            try:
+                from .terminal_manager import terminal_manager
+
+                terminal_manager.notify_local_file_delete(self.project_id, path)
+            except Exception:
+                pass
             return {'deleted': path}
         except (CodeAgentError, OSError) as exc:
             return {'error': str(exc)}
@@ -373,6 +385,12 @@ class AgentWorkspace:
                 return {'error': 'Destination path already exists.'}
             dst.parent.mkdir(parents=True, exist_ok=True)
             src.rename(dst)
+            try:
+                from .terminal_manager import terminal_manager
+
+                terminal_manager.notify_local_workspace_bulk_sync(self.project_id, self.root)
+            except Exception:
+                pass
             if self.persist:
                 self.sync_to_database(replace=True)
             return {'old_path': old_path, 'new_path': new_path}
