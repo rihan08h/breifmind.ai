@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Cpu,
@@ -14,13 +14,14 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
-import BuildTerminal from '../components/BuildTerminal';
 import {
   deleteTerminalSessionRemote,
   getAgentProjectZipUrl,
   listTerminalSessionsRemote,
   probeMcpServersRemote,
 } from '../services/api';
+
+const BuildTerminal = lazy(() => import('../components/BuildTerminal'));
 
 const TABS = [
   { id: 'problems', label: 'PROBLEMS', icon: AlertTriangle },
@@ -345,16 +346,18 @@ export default function BottomPanel({ hidden = false }) {
                 key={term.id}
                 className={isActive ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
               >
-                <BuildTerminal
-                  buildId={term.buildId}
-                  tabId={term.id}
-                  initialSessionId={term.initialSessionId || null}
-                  forceNew={Boolean(term.forceNew)}
-                  fullHeight
-                  isActive={isActive}
-                  isVisible={!hidden && wb.activeBottomTab === 'terminal'}
-                  onSessionBound={handleSessionBound}
-                />
+                <Suspense fallback={<span role="status">Opening terminal…</span>}>
+                  <BuildTerminal
+                    buildId={term.buildId}
+                    tabId={term.id}
+                    initialSessionId={term.initialSessionId || null}
+                    forceNew={Boolean(term.forceNew)}
+                    fullHeight
+                    isActive={isActive}
+                    isVisible={!hidden && wb.activeBottomTab === 'terminal'}
+                    onSessionBound={handleSessionBound}
+                  />
+                </Suspense>
               </div>
             );
           })}
