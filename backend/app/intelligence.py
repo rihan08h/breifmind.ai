@@ -237,12 +237,13 @@ def compute_clarity_breakdown(
     if not reqs:
         return {'score': 0, 'components': [], 'summary': 'No meaningful requirements extracted yet.'}
 
-    total = len(reqs)
-    human_approved = sum(1 for r in reqs if r.status == 'CONFIRMED' and r.approved is True)
-    confirmed_unapproved = sum(1 for r in reqs if r.status == 'CONFIRMED' and r.approved is not True)
+    active_reqs = [r for r in reqs if r.status != 'DEFERRED'] or reqs
+    total = len(active_reqs)
+    human_approved = sum(1 for r in active_reqs if r.status == 'CONFIRMED' and r.approved is True)
+    confirmed_unapproved = sum(1 for r in active_reqs if r.status == 'CONFIRMED' and r.approved is not True)
     literal_verified = sum(1 for e in evidence_results if e.get('verified') is True)
     open_conflicts = sum(1 for c in project.conflicts if not c.resolved)
-    open_blockers = sum(1 for r in reqs if r.is_blocker and not (r.status == 'CONFIRMED' and r.approved is True))
+    open_blockers = sum(1 for r in active_reqs if r.is_blocker and not (r.status == 'CONFIRMED' and r.approved is True))
     open_questions = sum(1 for q in project.questions if not q.answered)
     cycles = len(dep_graph.get('cycles', []))
 
@@ -300,15 +301,16 @@ def evaluate_readiness_gate(
     open_conflicts = [c for c in project.conflicts if not c.resolved]
     if open_conflicts:
         blockers.append(f'{len(open_conflicts)} unresolved conflict(s) must be resolved.')
+    active_reqs = [r for r in reqs if r.status != 'DEFERRED']
     unresolved_blockers = [
-        r for r in reqs if r.is_blocker and not (r.status == 'CONFIRMED' and r.approved is True)
+        r for r in active_reqs if r.is_blocker and not (r.status == 'CONFIRMED' and r.approved is True)
     ]
     if unresolved_blockers:
         codes = ', '.join(r.code for r in unresolved_blockers[:5])
         blockers.append(f'{len(unresolved_blockers)} blocking requirement(s) not yet human-approved ({codes}).')
-    unapproved_reqs = [r for r in reqs if r.approved is not True]
-    if reqs and unapproved_reqs:
-        blockers.append(f'{len(unapproved_reqs)}/{len(reqs)} requirement(s) await explicit human approval.')
+    unapproved_reqs = [r for r in active_reqs if r.approved is not True]
+    if active_reqs and unapproved_reqs:
+        blockers.append(f'{len(unapproved_reqs)}/{len(active_reqs)} requirement(s) await explicit human approval.')
     if not dep_graph.get('is_dag', True):
         blockers.append(f"{len(dep_graph['cycles'])} circular dependency cycle(s) detected.")
 
