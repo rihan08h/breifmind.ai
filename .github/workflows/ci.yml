@@ -19,6 +19,7 @@ jobs:
       - name: Run backend unit tests
         working-directory: backend
         run: |
+          python -m unittest discover -s tests -p "test_source_integrity.py" -v
           python -m unittest discover -s tests -p "test_system_info.py" -v
           python -m unittest discover -s tests -p "test_llm_and_codefolder.py" -v
           python -m unittest discover -s tests -p "test_intelligence_and_auth.py" -v
@@ -41,6 +42,9 @@ jobs:
       - name: Run frontend utility checks
         run: |
           node -e "import('./frontend/src/utils/evaluationLab.mjs').then(m => { const s = m.runGuardrailSuite(); if (s.passed !== s.total) process.exit(1); console.log('Guardrails:', s.passed + '/' + s.total); })"
+      - name: Verify storefront recovery template
+        working-directory: backend/app/templates/storefront
+        run: npm ci --ignore-scripts && npm run build
       - name: Build production bundle
         working-directory: frontend
         run: npm run build
