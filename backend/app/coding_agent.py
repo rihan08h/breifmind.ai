@@ -549,7 +549,7 @@ async def answer_with_agent_async(
         # code blocks / "what would you like to build next?" suggestions without editing files.
         non_doc_files = [f for f in workspace.list_files() if not f.startswith('docs/') and f != 'README.md']
         if (
-            task == 'coding'
+            task in ('coding', 'repair')
             and _is_actionable_code_request(clean_message)
             and not _did_write_workspace(tool_trace)
             and (not non_doc_files or _response_looks_like_unapplied_code_or_menu(answer))
