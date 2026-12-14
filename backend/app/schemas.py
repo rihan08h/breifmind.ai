@@ -1,13 +1,15 @@
 from typing import Any, Literal, Optional, List
 from pydantic import BaseModel, Field
 
-RequirementStatus = Literal['CONFIRMED', 'MISSING', 'CONFLICT', 'UNVERIFIED']
+RequirementStatus = Literal['CONFIRMED', 'MISSING', 'CONFLICT', 'UNVERIFIED', 'DEFERRED']
 ProvenanceType = Literal[
     'Client Stated',
     'Clarified in Q&A',
     'Unresolved Gap',
     'AI Assumption',
+    'Delegated to Agent',
 ]
+RequirementPriority = Literal['critical', 'optional', 'deferred']
 WorkflowStage = Literal['INTAKE', 'INTERVIEW', 'VALIDATION', 'COMPILED']
 
 
@@ -24,6 +26,11 @@ class RequirementNode(BaseModel):
     is_blocker: bool = False
     approved: bool = False
     depends_on: List[str] = Field(default_factory=list)
+    topic_key: Optional[str] = None
+    priority: RequirementPriority = 'critical'
+    delegated: bool = False
+    delegation_note: Optional[str] = None
+    acceptance_criteria: List[str] = Field(default_factory=list)
 
 
 class SmartQuestion(BaseModel):
@@ -35,6 +42,8 @@ class SmartQuestion(BaseModel):
     allow_custom: bool = True
     answered: bool = False
     selected_option: Optional[str] = None
+    topic_key: Optional[str] = None
+    delegation_allowed: bool = True
 
 
 class ConflictItem(BaseModel):
