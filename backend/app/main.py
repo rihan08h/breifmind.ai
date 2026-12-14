@@ -28,7 +28,7 @@ from fastapi import (
     WebSocket,
 )
 import jwt
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 import httpx
@@ -48,7 +48,21 @@ from .pipeline_jobs import (
     start_pipeline_job,
     stream_job_events,
 )
+from .live_preview import (
+    classify_preview_error,
+    handle_preview_viewer_websocket,
+    inspect_build_workspace_plan,
+    live_preview_manager,
+    save_persisted_launch_choice,
+)
 from .sandbox_runtime import run_terminal_websocket, runtime_isolation_status, supervisor
+from .terminal_manager import (
+    TerminalQuotaExceededError,
+    TerminalRuntimeUnavailableError,
+    handle_terminal_websocket,
+    resolve_local_owner_id,
+    terminal_manager,
+)
 from .tasks_and_artifacts import (
     capture_workspace_snapshot,
     compute_workspace_changes,
@@ -72,6 +86,13 @@ from .ai_interface import (
     compile_12_section_brief,
     extract_initial_requirements,
     process_interview_answer,
+)
+from .clarification_engine import apply_clarification_answer_resolution
+from .engineering_verification import (
+    analyze_change_impact,
+    get_latest_verification_report,
+    render_verification_report_markdown,
+    run_engineering_verification,
 )
 from .coding_agent import (
     AgentWorkspace,
@@ -211,6 +232,10 @@ def get_db():
 
 @app.on_event('startup')
 async def warm_groq_catalogue():
+    try:
+        await asyncio.to_thread(terminal_manager.reconcile_and_reap)
+    except Exception:
+        logger.debug('Initial terminal session reconciliation skipped.', exc_info=True)
     if os.getenv('GROQ_API_KEY', '').strip():
         from LLM import get_router
         app.state.groq_warmup = asyncio.create_task(
@@ -227,6 +252,10 @@ async def close_shared_resources():
     if warmup is not None:
         await asyncio.gather(warmup, return_exceptions=True)
         app.state.groq_warmup = None
+    try:
+        await asyncio.to_thread(terminal_manager.shutdown_all)
+    except Exception:
+        logger.debug('Terminal manager shutdown cleanup warning.', exc_info=True)
     close_pool()
     shutdown()
 
@@ -891,21 +920,115 @@ def api_download_agent_project(
     )
 
 
+class SelectWorkspaceLaunchPlanRequest(BaseModel):
+    candidate_id: str
+    revision_hash: Optional[str] = None
+
+
+class CreateTerminalSessionRequest(BaseModel):
+    session_id: Optional[str] = None
+    cols: int = 120
+    rows: int = 28
+    force_new: bool = False
+
+
+class CleanupTerminalSessionsRequest(BaseModel):
+    close_detached: bool = False
+
+
+def _resolve_terminal_owner(user: Optional[UserProfile], request: Optional[Request] = None) -> str:
+    norm = _normalize_user(user)
+    if norm is not None:
+        return norm.id
+    client_id = request.headers.get('x-briefmind-client-id') if request is not None else None
+    return resolve_local_owner_id(None, client_id)
+
+
+class LivePreviewStartRequest(BaseModel):
+    candidate_id: Optional[str] = None
+    prefer_private_browser: Optional[bool] = None
+    force_restart: bool = False
+
+
+@app.get(
+    '/api/agent/builds/{build_id}/workspace/plan',
+    dependencies=[Depends(_authorize_agent_build_access)],
+)
+def api_get_workspace_launch_plan(build_id: str):
+    return inspect_build_workspace_plan(build_id).to_dict()
+
+
+@app.post(
+    '/api/agent/builds/{build_id}/workspace/plan',
+    dependencies=[Depends(_authorize_agent_build_access)],
+)
+def api_select_workspace_launch_plan(
+    build_id: str,
+    payload: SelectWorkspaceLaunchPlanRequest,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    plan = inspect_build_workspace_plan(build_id)
+    if payload.revision_hash and payload.revision_hash != plan.revision_hash:
+        raise HTTPException(
+            status_code=409,
+            detail='Workspace files changed since the launch plan was loaded. Refresh and select again.',
+        )
+    match = next((c for c in plan.candidates if c.id == payload.candidate_id), None)
+    if match is None:
+        raise HTTPException(status_code=400, detail=f'Unknown launch candidate "{payload.candidate_id}".')
+    actor = _normalize_user(user).id if _normalize_user(user) else 'local-dev'
+    save_persisted_launch_choice(
+        build_id,
+        candidate_id=match.id,
+        revision_hash=plan.revision_hash,
+        updated_by=actor,
+    )
+    return inspect_build_workspace_plan(build_id).to_dict()
+
+
 @app.get(
     '/api/agent/builds/{build_id}/process',
     dependencies=[Depends(_authorize_agent_build_access)],
 )
 def api_build_process_status(build_id: str):
-    return supervisor.status(build_id)
+    live_sess = live_preview_manager.get(build_id)
+    if live_sess is not None:
+        live_st = live_sess.to_status_dict()
+        return {
+            **supervisor.status(build_id),
+            **live_st,
+            'port': live_st.get('frontend_port') or live_st.get('backend_port'),
+        }
+    return {
+        **supervisor.status(build_id),
+        'stage': 'awaiting_execution',
+        'stage_label': 'Awaiting execution',
+        'ready': False,
+        'runtime_provider': None,
+        'runtime_label': 'Not initialized',
+        'port': None,
+    }
 
 
 @app.post(
     '/api/agent/builds/{build_id}/process/start',
     dependencies=[Depends(_authorize_agent_build_access)],
 )
-def api_build_process_start(build_id: str):
+def api_build_process_start(
+    build_id: str,
+    request: Request,
+    payload: Optional[LivePreviewStartRequest] = None,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
     try:
-        return supervisor.start(build_id)
+        return live_preview_manager.start(
+            build_id,
+            owner_id=owner,
+            candidate_id=payload.candidate_id if payload else None,
+            prefer_private_browser=payload.prefer_private_browser if payload else None,
+            force_restart=bool(payload.force_restart) if payload else False,
+        )
     except CodeAgentError as exc:
         _raise_code_agent_http_error(exc)
     except RuntimeError as exc:
@@ -917,72 +1040,81 @@ def api_build_process_start(build_id: str):
     dependencies=[Depends(_authorize_agent_build_access)],
 )
 def api_build_process_stop(build_id: str):
-    return supervisor.stop(build_id)
+    live_st = live_preview_manager.stop(build_id)
+    sup_st = supervisor.stop(build_id)
+    return {**sup_st, **live_st}
 
 
 @app.post(
     '/api/agent/builds/{build_id}/process/restart',
     dependencies=[Depends(_authorize_agent_build_access)],
 )
-def api_build_process_restart(build_id: str):
+def api_build_process_restart(
+    build_id: str,
+    request: Request,
+    payload: Optional[LivePreviewStartRequest] = None,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
     try:
-        return supervisor.restart(build_id)
+        return live_preview_manager.start(
+            build_id,
+            owner_id=owner,
+            candidate_id=payload.candidate_id if payload else None,
+            prefer_private_browser=payload.prefer_private_browser if payload else None,
+            force_restart=True,
+        )
     except CodeAgentError as exc:
         _raise_code_agent_http_error(exc)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@app.api_route(
-    '/api/agent/builds/{build_id}/preview',
-    methods=['GET', 'HEAD'],
-    dependencies=[Depends(_authorize_preview_access)],
+@app.get(
+    '/api/agent/builds/{build_id}/preview/live/status',
+    dependencies=[Depends(_authorize_agent_build_access)],
 )
-@app.api_route(
-    '/api/agent/builds/{build_id}/preview/{subpath:path}',
-    methods=['GET', 'HEAD'],
-    dependencies=[Depends(_authorize_preview_access)],
-)
-async def api_build_preview_proxy(build_id: str, request: Request, subpath: str = ''):
-    preview_status = runtime_isolation_status()
-    if not preview_status['preview_available']:
-        raise HTTPException(
-            status_code=503,
-            detail=preview_status.get('preview_public_block_reason')
-            or 'Preview runtime is unavailable.',
-        )
-    target = supervisor.get_preview_target(build_id)
-    if target is None:
-        raise HTTPException(
-            status_code=503,
-            detail='Preview server is not running for this build. Start it first.',
-        )
-    query = f'?{request.url.query}' if request.url.query else ''
-    target_url = f'{target}/{subpath}{query}'
-    proxy_headers = dict(supervisor.get_preview_headers(build_id))
-    accept_header = request.headers.get('accept')
-    if accept_header:
-        proxy_headers['accept'] = accept_header
-    try:
-        async with httpx.AsyncClient(follow_redirects=False, timeout=15.0) as client:
-            upstream = await client.request(
-                request.method,
-                target_url,
-                headers=proxy_headers,
-            )
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f'Preview proxy error: {exc}') from exc
-
-    excluded = {'content-encoding', 'content-length', 'transfer-encoding', 'connection', 'x-frame-options'}
-    headers = {
-        k: v for k, v in upstream.headers.items() if k.lower() not in excluded
+def api_live_preview_status(build_id: str):
+    return {
+        **live_preview_manager.status(build_id),
+        'plan': inspect_build_workspace_plan(build_id).to_dict(),
     }
-    return Response(
-        content=upstream.content,
-        status_code=upstream.status_code,
-        headers=headers,
-        media_type=upstream.headers.get('content-type'),
-    )
+
+
+@app.post(
+    '/api/agent/builds/{build_id}/preview/live/start',
+    dependencies=[Depends(_authorize_agent_build_access)],
+)
+def api_live_preview_start(
+    build_id: str,
+    request: Request,
+    payload: Optional[LivePreviewStartRequest] = None,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
+    try:
+        return live_preview_manager.start(
+            build_id,
+            owner_id=owner,
+            candidate_id=payload.candidate_id if payload else None,
+            prefer_private_browser=payload.prefer_private_browser if payload else None,
+            force_restart=bool(payload.force_restart) if payload else False,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post(
+    '/api/agent/builds/{build_id}/preview/live/stop',
+    dependencies=[Depends(_authorize_agent_build_access)],
+)
+def api_live_preview_stop(build_id: str):
+    return live_preview_manager.stop(build_id)
+
+
+@app.websocket('/api/agent/builds/{build_id}/preview/viewer')
+async def api_build_preview_viewer_ws(websocket: WebSocket, build_id: str):
+    await handle_preview_viewer_websocket(websocket, build_id)
 
 
 @app.post('/api/agent/builds/{build_id}/preview/access')
@@ -1028,9 +1160,154 @@ def api_issue_build_preview_access(
         httponly=True,
         secure=os.getenv('AUTH_REQUIRED', 'false').strip().lower() in ('1', 'true', 'yes'),
         samesite='none' if os.getenv('AUTH_REQUIRED', 'false').strip().lower() in ('1', 'true', 'yes') else 'lax',
-        path=f'/api/agent/builds/{quote(build_id, safe="")}/preview',
+        path=f'/api/agent/builds/{quote(build_id, safe="")}/',
     )
     return {'expires_in': ttl_seconds}
+
+
+@app.api_route(
+    '/api/agent/builds/{build_id}/preview-port/{port}',
+    methods=['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    dependencies=[Depends(_authorize_preview_access)],
+)
+@app.api_route(
+    '/api/agent/builds/{build_id}/preview-port/{port}/{subpath:path}',
+    methods=['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    dependencies=[Depends(_authorize_preview_access)],
+)
+async def api_build_preview_port_proxy(
+    build_id: str,
+    port: int,
+    request: Request,
+    subpath: str = '',
+    user: Optional[UserProfile] = Depends(get_optional_user),
+):
+    """Authenticated proxy to a specific port inside this build's isolated runtime (supports multi-preview & pasted localhost:<port> URLs)."""
+    preview_status = runtime_isolation_status()
+    if not preview_status['preview_available']:
+        raise HTTPException(
+            status_code=503,
+            detail=preview_status.get('preview_public_block_reason')
+            or 'Preview runtime is unavailable.',
+        )
+    if port < 1024 or port > 65535:
+        raise HTTPException(status_code=400, detail='Preview port must be between 1024 and 65535.')
+
+    norm_user = _normalize_user(user)
+    owner_id = norm_user.id if norm_user else 'local-dev'
+    target_base: Optional[str] = None
+    proxy_headers: dict[str, str] = {}
+
+    rt = terminal_manager.get_shared_runtime(build_id, owner_id)
+    if rt is None and owner_id == 'local-dev':
+        any_rts = terminal_manager.get_any_runtime_for_build(build_id)
+        rt = any_rts[0] if any_rts else None
+
+    if rt is not None and rt.runtime_kind == 'e2b' and rt.sandbox is not None:
+        remote_host = rt.sandbox.get_host(port)
+        target_base = f'https://{remote_host}'
+        token = getattr(rt.sandbox, 'traffic_access_token', None)
+        if token:
+            proxy_headers['e2b-traffic-access-token'] = token
+    else:
+        sess = live_preview_manager.get(build_id)
+        if sess is not None and sess.running and sess.mode in ('local_fullstack', 'local_single'):
+            allowed_ports = {p for p in (sess.frontend_port, sess.backend_port) if p}
+            if port in allowed_ports:
+                target_base = f'http://127.0.0.1:{port}'
+
+    if target_base is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f'No active isolated runtime found for port {port}. Start Preview or run your server in the terminal first.',
+        )
+
+    query = f'?{request.url.query}' if request.url.query else ''
+    target_url = f'{target_base}/{subpath}{query}'
+    for safe_hdr in ('accept', 'content-type'):
+        hdr_val = request.headers.get(safe_hdr)
+        if hdr_val:
+            proxy_headers[safe_hdr] = hdr_val
+    body_bytes = await request.body() if request.method not in ('GET', 'HEAD', 'OPTIONS') else None
+    try:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
+            upstream = await client.request(
+                request.method,
+                target_url,
+                headers=proxy_headers,
+                content=body_bytes if body_bytes else None,
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f'Preview port {port} proxy error: {exc}') from exc
+
+    excluded = {'content-encoding', 'content-length', 'transfer-encoding', 'connection', 'x-frame-options'}
+    headers = {k: v for k, v in upstream.headers.items() if k.lower() not in excluded}
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        headers=headers,
+        media_type=upstream.headers.get('content-type'),
+    )
+
+
+@app.api_route(
+    '/api/agent/builds/{build_id}/preview',
+    methods=['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    dependencies=[Depends(_authorize_preview_access)],
+)
+@app.api_route(
+    '/api/agent/builds/{build_id}/preview/{subpath:path}',
+    methods=['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    dependencies=[Depends(_authorize_preview_access)],
+)
+async def api_build_preview_proxy(build_id: str, request: Request, subpath: str = ''):
+    preview_status = runtime_isolation_status()
+    if not preview_status['preview_available']:
+        raise HTTPException(
+            status_code=503,
+            detail=preview_status.get('preview_public_block_reason')
+            or 'Preview runtime is unavailable.',
+        )
+    target, live_headers = live_preview_manager.get_proxy_target_and_headers(build_id)
+    if target is not None:
+        proxy_headers = dict(live_headers)
+    else:
+        target = supervisor.get_preview_target(build_id)
+        proxy_headers = dict(supervisor.get_preview_headers(build_id))
+    if target is None:
+        raise HTTPException(
+            status_code=503,
+            detail='Preview server is not running for this build. Start it first.',
+        )
+    query = f'?{request.url.query}' if request.url.query else ''
+    target_url = f'{target}/{subpath}{query}'
+    # Forward ONLY safe content negotiation headers; NEVER forward BriefMind cookies or Authorization!
+    for safe_hdr in ('accept', 'content-type'):
+        hdr_val = request.headers.get(safe_hdr)
+        if hdr_val:
+            proxy_headers[safe_hdr] = hdr_val
+    body_bytes = await request.body() if request.method not in ('GET', 'HEAD', 'OPTIONS') else None
+    try:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
+            upstream = await client.request(
+                request.method,
+                target_url,
+                headers=proxy_headers,
+                content=body_bytes if body_bytes else None,
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f'Preview proxy error: {exc}') from exc
+
+    excluded = {'content-encoding', 'content-length', 'transfer-encoding', 'connection', 'x-frame-options'}
+    headers = {
+        k: v for k, v in upstream.headers.items() if k.lower() not in excluded
+    }
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        headers=headers,
+        media_type=upstream.headers.get('content-type'),
+    )
 
 
 @app.post(
@@ -1079,8 +1356,131 @@ def api_issue_terminal_access(
     return {'ticket': ticket, 'expires_in': 45}
 
 
+@app.get('/api/terminal/sessions')
+def api_list_all_user_terminal_sessions(
+    request: Request,
+    build_id: Optional[str] = None,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
+    return terminal_manager.list_owner_sessions(owner, build_id=build_id)
+
+
+@app.post('/api/terminal/sessions/cleanup')
+def api_cleanup_user_terminal_sessions(
+    request: Request,
+    payload: Optional[CleanupTerminalSessionsRequest] = None,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
+    reaped = terminal_manager.reconcile_and_reap(
+        owner_id=owner,
+        close_detached=bool(payload.close_detached) if payload else False,
+        check_e2b=True,
+    )
+    summary = terminal_manager.list_owner_sessions(owner)
+    summary['cleanup'] = reaped
+    return summary
+
+
+@app.delete('/api/terminal/sessions/{session_id}')
+def api_kill_user_terminal_session(
+    session_id: str,
+    request: Request,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
+    killed = terminal_manager.kill_session_by_owner(session_id, owner)
+    if not killed:
+        raise HTTPException(status_code=404, detail='Terminal session not found.')
+    summary = terminal_manager.list_owner_sessions(owner)
+    return {'deleted': True, 'session_id': session_id, **summary}
+
+
+@app.get(
+    '/api/agent/builds/{build_id}/terminal/sessions',
+    dependencies=[Depends(_authorize_agent_build_access)],
+)
+def api_list_terminal_sessions(
+    build_id: str,
+    request: Request,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
+    return terminal_manager.list_owner_sessions(owner, build_id=build_id)
+
+
+@app.post(
+    '/api/agent/builds/{build_id}/terminal/sessions',
+    dependencies=[Depends(_authorize_agent_build_access)],
+)
+def api_create_terminal_session(
+    build_id: str,
+    request: Request,
+    payload: Optional[CreateTerminalSessionRequest] = None,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
+    ws = AgentWorkspace(build_id, persist=True)
+    try:
+        session, reattached, expired_notice = terminal_manager.create_or_reattach(
+            build_id=build_id,
+            owner_id=owner,
+            workspace=ws,
+            requested_session_id=payload.session_id if payload else None,
+            cols=payload.cols if payload else 120,
+            rows=payload.rows if payload else 28,
+            force_new=bool(payload.force_new) if payload else False,
+        )
+    except TerminalRuntimeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except TerminalQuotaExceededError as exc:
+        detail: Any = {'message': str(exc), **(exc.meta or {})} if exc.meta else str(exc)
+        raise HTTPException(status_code=429, detail=detail) from exc
+    return {
+        'session': session.to_dict(),
+        'reattached': reattached,
+        'expired_notice': expired_notice,
+    }
+
+
+@app.post(
+    '/api/agent/builds/{build_id}/terminal/sync',
+    dependencies=[Depends(_authorize_agent_build_access)],
+)
+def api_sync_terminal_workspace(
+    build_id: str,
+    request: Request,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
+    return terminal_manager.sync_build_workspace(build_id, owner, direction='both')
+
+
+@app.delete(
+    '/api/agent/builds/{build_id}/terminal/sessions/{session_id}',
+    dependencies=[Depends(_authorize_agent_build_access)],
+)
+def api_kill_terminal_session(
+    build_id: str,
+    session_id: str,
+    request: Request,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+):
+    owner = _resolve_terminal_owner(user, request)
+    killed = terminal_manager.kill_session(session_id, build_id, owner)
+    if not killed:
+        raise HTTPException(status_code=404, detail='Terminal session not found.')
+    return {'deleted': True, 'session_id': session_id}
+
+
 @app.websocket('/api/agent/builds/{build_id}/terminal')
 async def api_build_terminal_ws(websocket: WebSocket, build_id: str):
+    protocol = (websocket.query_params.get('protocol') or '').strip().lower()
+    session_id = (websocket.query_params.get('session_id') or '').strip()
+    if protocol in ('v2', '2', 'json') or session_id:
+        await handle_terminal_websocket(websocket, build_id)
+        return
     await run_terminal_websocket(websocket, build_id)
 
 
@@ -2458,6 +2858,16 @@ async def _run_autonomous_build_task(
         _ensure_runnable_package_json(resolved_build_id)
         try:
             ws = AgentWorkspace(resolved_build_id, persist=True)
+            from .workspace_detector import repair_workspace_deterministic
+
+            det_repair = repair_workspace_deterministic(ws)
+            if det_repair.repaired:
+                ws.sync_to_database(replace=True)
+                steps.append({
+                    'stage': 'validate_repair',
+                    'status': 'done',
+                    'detail': '; '.join(det_repair.actions),
+                })
             ws.write_file('docs/ENGINEERING_BRIEF.md', render_brief_markdown(project))
             ws.write_file('docs/IMPLEMENTATION_PLAN.md', plan_md)
             from .sandbox_runtime import sync_workspace_to_active_e2b_terminals
@@ -2538,7 +2948,11 @@ async def _run_autonomous_build_task(
                     })
                     break
                 except Exception as exc:
-                    if preview_attempt == 0 and not is_task_cancelled(db, task_id):
+                    if (
+                        preview_attempt == 0
+                        and not is_task_cancelled(db, task_id)
+                        and classify_preview_error(str(exc)) != 'infrastructure'
+                    ):
                         repair_ws = AgentWorkspace(resolved_build_id, persist=True)
                         repair_files = repair_ws.list_files()
                         update_agent_task_status(
@@ -2590,6 +3004,33 @@ async def _run_autonomous_build_task(
         if is_task_cancelled(db, task_id):
             return
 
+        verification_report: Optional[dict[str, Any]] = None
+        try:
+            verification_report = await asyncio.to_thread(
+                run_engineering_verification,
+                db,
+                project,
+                build_id=resolved_build_id,
+                ensure_running=False,
+            )
+            ws_ver = AgentWorkspace(resolved_build_id, persist=True)
+            ws_ver.write_file(
+                'docs/VERIFICATION_REPORT.md',
+                render_verification_report_markdown(verification_report),
+            )
+            summary = verification_report.get('summary') or {}
+            steps.append({
+                'stage': 'verification',
+                'status': 'done' if verification_report.get('status') in ('passed', 'partial') else 'warning',
+                'detail': (
+                    f"Requirement traceability & functional verification: "
+                    f"{summary.get('passed_count', 0)}/{summary.get('active_requirements', 0)} passed "
+                    f"({summary.get('requirement_coverage_pct', 0)}% verified coverage)."
+                ),
+            })
+        except Exception:
+            logger.exception('Could not persist verification report for task %s', task_id)
+
         finished_at = perf_counter()
         timings_ms: dict[str, Any] = {
             'brief_wait': round((brief_finished - brief_started) * 1000),
@@ -2613,6 +3054,7 @@ async def _run_autonomous_build_task(
             },
             'browser_preview': browser_preview,
             'runtime': runtime_status,
+            'verification_report': verification_report,
             'application_ready': bool(
                 runtime_status
                 and runtime_status.get('running')
@@ -2884,80 +3326,16 @@ def api_answer_question(
         _raise_ai_http_error(exc)
     _set_ai_model_header(response, result.model_used, getattr(result, 'fallback_from', ''))
 
-    target_q.answered = True
-    target_q.selected_option = payload.answer.strip()
-    project.turn_count += 1
-
-    if result.resolved_req_id and not result.detected_conflicts:
-        for req in project.requirements:
-            if req.id == result.resolved_req_id:
-                req.statement = result.resolved_statement or payload.answer.strip()
-                req.source_quote = payload.answer.strip()
-                req.status = 'CONFIRMED'
-                req.provenance = 'Clarified in Q&A'
-                req.source_turn = project.turn_count
-                req.is_blocker = False
-                # Model resolution cannot self-certify human approval
-                req.approved = False
-
-    if result.new_requirements:
-        project.requirements.extend(result.new_requirements)
-
-    if result.detected_conflicts:
-        project.conflicts.extend(result.detected_conflicts)
-        conflicted_ids = {
-            node_id
-            for conflict in result.detected_conflicts
-            for node_id in (conflict.node_a_id, conflict.node_b_id)
-        }
-        for requirement in project.requirements + result.new_requirements:
-            if requirement.id in conflicted_ids:
-                requirement.status = 'CONFLICT'
-                requirement.approved = False
-                requirement.is_blocker = True
-
-    has_unresolved_reqs = any(
-        req.status in ('MISSING', 'UNVERIFIED') for req in project.requirements
+    apply_clarification_answer_resolution(
+        project,
+        target_q,
+        payload.answer,
+        resolved_req_id=result.resolved_req_id,
+        resolved_statement=result.resolved_statement,
+        new_requirements=list(result.new_requirements or []),
+        detected_conflicts=list(result.detected_conflicts or []),
+        proposed_next_question=result.next_question,
     )
-    existing_prompts = {
-        ' '.join(q.prompt.lower().split()) for q in project.questions
-    }
-    confirmed_ids = {
-        req.id for req in project.requirements if req.status == 'CONFIRMED'
-    }
-
-    should_append_next = False
-    if result.next_question and has_unresolved_reqs:
-        norm_prompt = ' '.join(result.next_question.prompt.lower().split())
-        target_id = result.next_question.target_req_id
-        is_duplicate_prompt = norm_prompt in existing_prompts
-        targets_confirmed = bool(target_id and target_id in confirmed_ids)
-        if not is_duplicate_prompt and not targets_confirmed:
-            should_append_next = True
-
-    if should_append_next and result.next_question:
-        project.questions.append(result.next_question)
-    elif all(q.answered for q in project.questions):
-        unresolved = next(
-            (requirement for requirement in project.requirements if requirement.status == 'MISSING'),
-            None,
-        )
-        if unresolved:
-            project.questions.append(
-                SmartQuestion(
-                    id=f'q-{uuid.uuid4().hex[:8]}',
-                    target_req_id=unresolved.id,
-                    category=unresolved.category,
-                    prompt=(
-                        'To move forward, please make or confirm a specific choice for this '
-                        f'unresolved requirement: {unresolved.statement.rstrip(".?")}?'
-                    ),
-                    allow_custom=True,
-                )
-            )
-            project.stage = 'INTERVIEW'
-        else:
-            project.stage = 'VALIDATION'
 
     project.clarity_score = compute_clarity_score(project)
     _save_answer_revision(db, project)
@@ -3319,4 +3697,109 @@ def api_export_pdf(project_id: str, db: sqlite3.Connection = Depends(get_db)):
         content=pdf_bytes,
         media_type='application/pdf',
         headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
+
+
+class RunVerificationRequest(BaseModel):
+    build_id: Optional[str] = None
+    ensure_running: bool = False
+
+
+class ChangeImpactRequest(BaseModel):
+    change_request: str = Field(..., min_length=3, max_length=8000)
+    build_id: Optional[str] = None
+
+
+@app.get(
+    '/api/projects/{project_id}/verification-report',
+    dependencies=[Depends(_authorize_project_access)],
+)
+def api_get_verification_report(
+    project_id: str,
+    build_id: Optional[str] = None,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+    return get_latest_verification_report(db, project, build_id=build_id)
+
+
+@app.post(
+    '/api/projects/{project_id}/verify',
+    dependencies=[Depends(_authorize_project_access)],
+)
+def api_run_project_verification(
+    project_id: str,
+    request: Request,
+    payload: Optional[RunVerificationRequest] = None,
+    user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+    owner = _resolve_terminal_owner(user, request)
+    report = run_engineering_verification(
+        db,
+        project,
+        build_id=payload.build_id if payload else None,
+        owner_id=owner,
+        ensure_running=bool(payload.ensure_running) if payload else False,
+    )
+    resolved_bid = report.get('build_id')
+    if resolved_bid:
+        try:
+            ws = AgentWorkspace(resolved_bid, persist=True)
+            ws.write_file('docs/VERIFICATION_REPORT.md', render_verification_report_markdown(report))
+        except Exception:
+            pass
+    return report
+
+
+@app.get(
+    '/api/projects/{project_id}/verification-report/export',
+    dependencies=[Depends(_authorize_project_access)],
+)
+def api_export_verification_report(
+    project_id: str,
+    format: str = 'markdown',
+    build_id: Optional[str] = None,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+    report = get_latest_verification_report(db, project, build_id=build_id)
+    safe_name = re.sub(r'[^a-z0-9_-]+', '_', project.title.lower()).strip('_') or 'project'
+    if format.strip().lower() == 'json':
+        return Response(
+            content=json.dumps(report, indent=2),
+            media_type='application/json',
+            headers={'Content-Disposition': f'attachment; filename="{safe_name}_verification_report.json"'},
+        )
+    md = render_verification_report_markdown(report)
+    return PlainTextResponse(
+        content=md,
+        headers={'Content-Disposition': f'attachment; filename="{safe_name}_verification_report.md"'},
+    )
+
+
+@app.post(
+    '/api/projects/{project_id}/impact-analysis',
+    dependencies=[Depends(_authorize_project_access)],
+)
+def api_project_impact_analysis(
+    project_id: str,
+    payload: ChangeImpactRequest,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    project = get_project(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail='Project brief not found')
+    return analyze_change_impact(
+        db,
+        project,
+        payload.change_request,
+        build_id=payload.build_id,
     )
