@@ -102,7 +102,7 @@ from .coding_agent import (
     delete_project_workspace,
     new_project_id,
 )
-from .database import get_connection, init_db, release_read
+from .database import check_database_readiness, get_connection, init_db, release_read
 from .file_events import subscribe
 from .latency import TimingMiddleware
 from .quick_page import page_request, generate_page
@@ -208,16 +208,38 @@ app.include_router(auth_router)
 
 @app.exception_handler(Exception)
 async def _unhandled_exception_handler(request: Request, exc: Exception):
-    """Return structured JSON with CORS headers so browsers never mask 500s as Network Error."""
-    logger.error('Unhandled application exception type=%s', type(exc).__name__)
-    headers: dict[str, str] = {}
+    """Return structured JSON with CORS headers and sanitized diagnostics (never leaks secrets)."""
+    req_id = getattr(request.state, 'request_id', None) or request.headers.get('x-request-id') or uuid.uuid4().hex[:10]
+    exc_name = type(exc).__name__
+    logger.error(
+        'Unhandled application exception request_id=%s method=%s path=%s type=%s',
+        req_id,
+        request.method,
+        request.url.path,
+        exc_name,
+        exc_info=True,
+    )
+    headers: dict[str, str] = {'X-Request-ID': str(req_id)}
     origin = request.headers.get('origin')
     if origin and (origin in allow_origins or '*' in allow_origins):
         headers['Access-Control-Allow-Origin'] = origin
         headers['Access-Control-Allow-Credentials'] = 'true'
+
+    status_code = 500
+    if any(k in exc_name for k in ('PoolTimeout', 'OperationalError', 'InterfaceError', 'DatabaseError')):
+        status_code = 503
+        detail = 'Database connection is temporarily busy or unavailable. Please retry in a few seconds.'
+    elif 'IntegrityError' in exc_name or 'UniqueViolation' in exc_name:
+        status_code = 409
+        detail = 'A conflicting record already exists. Refresh and retry.'
+    elif isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or 'Timeout' in exc_name:
+        status_code = 504
+        detail = 'The request timed out before completing. Please retry.'
+    else:
+        detail = f'Unexpected server error ({exc_name}, ref {req_id}). Please retry the request.'
     return JSONResponse(
-        status_code=500,
-        content={'detail': 'Internal server error. Please retry the request.'},
+        status_code=status_code,
+        content={'detail': detail, 'error_type': exc_name, 'request_id': str(req_id)},
         headers=headers,
     )
 
@@ -263,7 +285,22 @@ async def close_shared_resources():
 @app.on_event('startup')
 def recover_interrupted_builds():
     validate_security_configuration()
-    init_db()
+    # A Render deploy briefly overlaps the old instance, which still holds pooled
+    # database connections. Retry instead of exiting (status 3) on the first
+    # transient pool/connection failure.
+    import time as _time
+    deadline = _time.monotonic() + float(os.getenv('BRIEFMIND_DB_STARTUP_WAIT', '90'))
+    delay = 1.0
+    while True:
+        try:
+            init_db()
+            break
+        except Exception as exc:
+            if _time.monotonic() + delay > deadline:
+                raise
+            logger.warning('Database not ready during startup (%s); retrying in %.0fs.', type(exc).__name__, delay)
+            _time.sleep(delay)
+            delay = min(delay * 2, 10.0)
     db = get_connection()
     try:
         recovered = recover_interrupted_build_tasks(db)
@@ -320,11 +357,14 @@ def _authorize_agent_build_access(
 ) -> None:
     if user is None:
         return
-    record = get_agent_build(db, build_id)
-    if not record:
-        raise HTTPException(status_code=404, detail='Code builder session not found')
-    if user.role != 'admin' and not agent_build_access_allowed(db, record, user.id):
-        raise HTTPException(status_code=403, detail='You do not have access to this build.')
+    try:
+        record = get_agent_build(db, build_id)
+        if not record:
+            raise HTTPException(status_code=404, detail='Code builder session not found')
+        if user.role != 'admin' and not agent_build_access_allowed(db, record, user.id):
+            raise HTTPException(status_code=403, detail='You do not have access to this build.')
+    finally:
+        release_read(db)
 
 
 def _normalize_user(user: Any) -> Optional[UserProfile]:
@@ -343,33 +383,36 @@ def _authorize_preview_access(
     db: sqlite3.Connection = Depends(get_db),
 ) -> None:
     user = _normalize_user(user)
-    if user:
-        record = get_agent_build(db, build_id)
-        if not record:
-            raise HTTPException(status_code=404, detail='Code builder session not found')
-        if user.role != 'admin' and not agent_build_access_allowed(db, record, user.id):
-            raise HTTPException(status_code=403, detail='You do not have access to this build.')
-        return
-    if os.getenv('AUTH_REQUIRED', 'false').strip().lower() not in ('1', 'true', 'yes'):
-        return
-
-    token = request.cookies.get(_preview_cookie_name(build_id))
-    if not token:
-        raise HTTPException(status_code=401, detail='Preview access is required.')
     try:
-        payload = decode_preview_token(token, build_id)
-    except jwt.PyJWTError as exc:
-        raise HTTPException(status_code=401, detail='Preview access has expired or is invalid.') from exc
+        if user:
+            record = get_agent_build(db, build_id)
+            if not record:
+                raise HTTPException(status_code=404, detail='Code builder session not found')
+            if user.role != 'admin' and not agent_build_access_allowed(db, record, user.id):
+                raise HTTPException(status_code=403, detail='You do not have access to this build.')
+            return
+        if os.getenv('AUTH_REQUIRED', 'false').strip().lower() not in ('1', 'true', 'yes'):
+            return
 
-    user_id = payload.get('sub')
-    if not isinstance(user_id, str):
-        raise HTTPException(status_code=401, detail='Preview access is invalid.')
-    active_user = db.execute('SELECT id FROM users WHERE id = ?', (user_id,)).fetchone()
-    record = get_agent_build(db, build_id)
-    if not active_user or not record:
-        raise HTTPException(status_code=401, detail='Preview access is invalid.')
-    if not agent_build_access_allowed(db, record, user_id):
-        raise HTTPException(status_code=403, detail='You do not have access to this build.')
+        token = request.cookies.get(_preview_cookie_name(build_id))
+        if not token:
+            raise HTTPException(status_code=401, detail='Preview access is required.')
+        try:
+            payload = decode_preview_token(token, build_id)
+        except jwt.PyJWTError as exc:
+            raise HTTPException(status_code=401, detail='Preview access has expired or is invalid.') from exc
+
+        user_id = payload.get('sub')
+        if not isinstance(user_id, str):
+            raise HTTPException(status_code=401, detail='Preview access is invalid.')
+        active_user = db.execute('SELECT id FROM users WHERE id = ?', (user_id,)).fetchone()
+        record = get_agent_build(db, build_id)
+        if not active_user or not record:
+            raise HTTPException(status_code=401, detail='Preview access is invalid.')
+        if not agent_build_access_allowed(db, record, user_id):
+            raise HTTPException(status_code=403, detail='You do not have access to this build.')
+    finally:
+        release_read(db)
 
 
 def _authorize_linked_project_access(
@@ -394,7 +437,10 @@ def _authorize_project_access(
 ) -> None:
     user = _normalize_user(user)
     if user is not None:
-        _authorize_linked_project_access(db, project_id, user)
+        try:
+            _authorize_linked_project_access(db, project_id, user)
+        finally:
+            release_read(db)
 
 
 def _authorize_task_access(
@@ -432,7 +478,10 @@ def _authorize_pipeline_job_access(
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail='Pipeline job not found')
-    _authorize_linked_project_access(db, job.project_id, user)
+    try:
+        _authorize_linked_project_access(db, job.project_id, user)
+    finally:
+        release_read(db)
 
 
 def _persist_agent_build(
@@ -491,6 +540,7 @@ def _persist_agent_build(
 
 @app.get('/api/health')
 def health_check():
+    # Fast process liveness probe: never opens a DB connection.
     # The router reads cached catalogue data only. Keep the health snapshot
     # current after warmup, credential rotation or an inference rejection.
     try:
@@ -499,9 +549,48 @@ def health_check():
         cached_ai = {'status': 'initializing'}
     return {
         'status': 'ok',
+        'check': 'liveness',
         'service': 'briefmind-backend',
         'ai': cached_ai,
         'mcp_servers': list(mcp_server_registry().keys()),
+    }
+
+
+@app.get('/api/health/live')
+def health_liveness():
+    """Dedicated process liveness endpoint — never waits on external databases or providers."""
+    return {
+        'status': 'ok',
+        'check': 'liveness',
+        'service': 'briefmind-backend',
+    }
+
+
+@app.get('/api/health/ready')
+def health_readiness():
+    """Dedicated database & runtime readiness endpoint — verifies live DB connectivity via SELECT 1."""
+    try:
+        db_status = check_database_readiness()
+    except Exception as exc:
+        logger.warning('Readiness check failed: %s', type(exc).__name__)
+        return JSONResponse(
+            status_code=503,
+            content={
+                'status': 'not_ready',
+                'check': 'readiness',
+                'service': 'briefmind-backend',
+                'database': {
+                    'status': 'error',
+                    'error_type': type(exc).__name__,
+                    'detail': str(exc) if isinstance(exc, RuntimeError) else 'Database connectivity check failed.',
+                },
+            },
+        )
+    return {
+        'status': 'ready',
+        'check': 'readiness',
+        'service': 'briefmind-backend',
+        'database': db_status,
     }
 
 
@@ -707,6 +796,7 @@ def api_get_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_db))
     dependencies=[Depends(_authorize_agent_build_access)],
 )
 def api_delete_agent_build(build_id: str, db: sqlite3.Connection = Depends(get_db)):
+    live_preview_manager.stop(build_id)
     supervisor.stop(build_id)
     try:
         deleted_files = delete_project_workspace(build_id)
@@ -862,6 +952,7 @@ async def api_agent_chat(
         if not linked_project:
             raise HTTPException(status_code=404, detail='Linked BriefMind project not found')
 
+    release_read(db)
     try:
         agent_kwargs: dict[str, Any] = {
             'message': payload.message,
@@ -909,6 +1000,7 @@ def api_download_agent_project(
             raise HTTPException(status_code=404, detail='Code builder session not found')
         if user.role != 'admin' and not agent_build_access_allowed(db, record, user.id):
             raise HTTPException(status_code=403, detail='You do not have access to this build.')
+    release_read(db)
     try:
         archive, filename = create_project_zip(project_id)
     except CodeAgentError as exc:
@@ -1010,6 +1102,21 @@ def api_build_process_status(build_id: str):
     }
 
 
+def _preview_start_failure(build_id: str, exc: Exception) -> HTTPException:
+    """Turn unexpected sandbox/SDK/database errors into an actionable 503 instead of a bare 500."""
+    logger.warning('Preview start failed for %s: %s', build_id, type(exc).__name__, exc_info=True)
+    name = type(exc).__name__
+    if 'PoolTimeout' in name or 'OperationalError' in name:
+        detail = 'Database is temporarily busy. Please retry the preview in a few seconds.'
+    elif 'Timeout' in name:
+        detail = 'The isolated sandbox did not respond in time. Please retry the preview.'
+    elif 'Auth' in name or 'Unauthorized' in name:
+        detail = 'Sandbox provider rejected the credentials. Check E2B_API_KEY on the server.'
+    else:
+        detail = f'Preview could not start ({name}). Workspace files are preserved; please retry.'
+    return HTTPException(status_code=503, detail=detail)
+
+
 @app.post(
     '/api/agent/builds/{build_id}/process/start',
     dependencies=[Depends(_authorize_agent_build_access)],
@@ -1033,6 +1140,10 @@ def api_build_process_start(
         _raise_code_agent_http_error(exc)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _preview_start_failure(build_id, exc) from exc
 
 
 @app.post(
@@ -1068,6 +1179,10 @@ def api_build_process_restart(
         _raise_code_agent_http_error(exc)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _preview_start_failure(build_id, exc) from exc
 
 
 @app.get(
@@ -1102,6 +1217,10 @@ def api_live_preview_start(
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _preview_start_failure(build_id, exc) from exc
 
 
 @app.post(
@@ -1478,7 +1597,7 @@ def api_kill_terminal_session(
 async def api_build_terminal_ws(websocket: WebSocket, build_id: str):
     protocol = (websocket.query_params.get('protocol') or '').strip().lower()
     session_id = (websocket.query_params.get('session_id') or '').strip()
-    if protocol in ('v2', '2', 'json') or session_id:
+    if os.getenv('ENVIRONMENT', '').strip().lower() == 'production' or protocol in ('v2', '2', 'json') or session_id:
         await handle_terminal_websocket(websocket, build_id)
         return
     await run_terminal_websocket(websocket, build_id)
@@ -1772,6 +1891,7 @@ class DiscoverInProjectRequest(BaseModel):
 @app.post('/api/projects/empty', response_model=ProjectRecord)
 def api_create_empty_project(
     payload: CreateEmptyProjectRequest,
+    request: Request,
     db: sqlite3.Connection = Depends(get_db),
     user: Optional[UserProfile] = Depends(enforce_auth_if_enabled),
 ):
@@ -1780,7 +1900,19 @@ def api_create_empty_project(
     if not name:
         raise HTTPException(status_code=400, detail='Project name is required.')
     ts = _now_iso()
-    project_id = f'proj-{uuid.uuid4().hex[:8]}'
+    idem_key = (request.headers.get('idempotency-key') or '').strip()[:120]
+    if idem_key:
+        owner_scope = user.id if user else 'anon'
+        seed = hashlib.sha256(f'{owner_scope}:{idem_key}'.encode('utf-8')).hexdigest()
+        project_id = f'proj-{seed[:8]}'
+        build_id = f'build-{seed[8:20]}'
+        existing = get_project(db, project_id)
+        if existing is not None:
+            return existing
+    else:
+        project_id = f'proj-{uuid.uuid4().hex[:8]}'
+        build_id = f'build-{uuid.uuid4().hex[:12]}'
+
     record = ProjectRecord(
         id=project_id,
         title=name,
@@ -1797,32 +1929,66 @@ def api_create_empty_project(
         created_at=ts,
         updated_at=ts,
     )
-    saved = save_project(db, record)
-    if user:
-        db.execute(
-            'INSERT INTO project_members (project_id, user_id, role, added_at) VALUES (?, ?, ?, ?)',
-            (project_id, user.id, 'owner', ts),
-        )
-        db.commit()
-    # Initialize an empty workspace folder strictly linked to this project
-    build_id = f'build-{uuid.uuid4().hex[:12]}'
-    AgentWorkspace(build_id, linked_project_id=project_id, persist=True)
-    save_agent_build(
-        db,
-        AgentBuildRecord(
-            id=build_id,
-            title=name,
-            linked_project_id=project_id,
-            created_by=user.id if user else None,
-            files=[],
-            messages=[],
-            tool_trace=[],
-            model_used='',
-            created_at=ts,
-            updated_at=ts,
+    build_record = AgentBuildRecord(
+        id=build_id,
+        title=name,
+        linked_project_id=project_id,
+        created_by=user.id if user else None,
+        files=[],
+        messages=[],
+        tool_trace=[],
+        model_used='',
+        created_at=ts,
+        updated_at=ts,
+    )
+    # Single atomic transaction for project + membership + empty build (eliminates 2 extra DB
+    # round-trips and prevents partial/duplicate writes when clients retry cold-start requests).
+    db.execute(
+        """
+        INSERT INTO projects (id, title, domain, stage, payload_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+        """,
+        (
+            record.id,
+            record.title,
+            record.domain,
+            record.stage,
+            record.model_dump_json(),
+            record.created_at,
+            record.updated_at,
         ),
     )
-    return saved
+    if user:
+        db.execute(
+            """
+            INSERT INTO project_members (project_id, user_id, role, added_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(project_id, user_id) DO NOTHING
+            """,
+            (project_id, user.id, 'owner', ts),
+        )
+    build_payload = build_record.model_dump(mode='json')
+    build_payload['created_by'] = build_record.created_by
+    db.execute(
+        """
+        INSERT INTO agent_builds (id, linked_project_id, title, payload_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO NOTHING
+        """,
+        (
+            build_record.id,
+            build_record.linked_project_id,
+            build_record.title,
+            json.dumps(build_payload),
+            build_record.created_at,
+            build_record.updated_at,
+        ),
+    )
+    db.commit()
+    release_read(db)
+    AgentWorkspace(build_id, linked_project_id=project_id, persist=False)
+    return record
 
 
 @app.post(
@@ -1914,7 +2080,11 @@ def api_analyze_prompt(
     saved = save_project(db, project)
     if user:
         db.execute(
-            'INSERT INTO project_members (project_id, user_id, role, added_at) VALUES (?, ?, ?, ?)',
+            """
+            INSERT INTO project_members (project_id, user_id, role, added_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(project_id, user_id) DO NOTHING
+            """,
             (project.id, user.id, 'owner', now),
         )
         db.commit()
@@ -1937,6 +2107,7 @@ def api_get_project(project_id: str, db: sqlite3.Connection = Depends(get_db)):
 def api_delete_project(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     builds = list_agent_builds(db, linked_project_id=project_id)
     for build in builds:
+        live_preview_manager.stop(build.id)
         supervisor.stop(build.id)
         delete_project_workspace(build.id)
     deleted = delete_project(db, project_id)
@@ -2051,6 +2222,7 @@ async def api_build_from_brief(
         'including a clear README.md with setup instructions.'
     )
 
+    release_read(db)
     try:
         result = await answer_with_agent_async(
             message=prompt,
@@ -2445,6 +2617,7 @@ def _spawn_autonomous_build_worker(
     plan_md: str,
     preferred_model: Optional[str] = None,
     agent_mode: Optional[str] = None,
+    preview_owner: str = 'local-dev',
 ) -> None:
     """Run autonomous build in a dedicated worker thread so sync DB/sandbox I/O never blocks HTTP polling."""
     def _runner() -> None:
@@ -2459,6 +2632,7 @@ def _spawn_autonomous_build_worker(
                         start_preview,
                         artifact,
                         plan_md,
+                        preview_owner=preview_owner,
                         agent_mode=agent_mode,
                         preferred_model=preferred_model,
                     ),
@@ -2567,6 +2741,7 @@ async def _run_autonomous_build_task(
     plan_md: str,
     preferred_model: Optional[str] = None,
     agent_mode: Optional[str] = None,
+    preview_owner: str = 'local-dev',
 ) -> None:
     worker_started = perf_counter()
     brief_job = first_file_watcher = None
@@ -2631,6 +2806,7 @@ async def _run_autonomous_build_task(
             }
             if preferred_model and preferred_model.strip().lower() != 'auto':
                 resume_kwargs['preferred_model'] = preferred_model.strip()
+            release_read(db)
             return await answer_with_agent_async(**resume_kwargs)
 
         release_read(db)
@@ -2665,6 +2841,7 @@ async def _run_autonomous_build_task(
                 if prior.get('status') == 'FAILED' and 'preview' in (prior.get('error') or '').lower():
                     prior_preview_error = prior.get('error')
                 break
+            release_read(db)
 
         # Safe continuation: if the workspace already contains a complete, valid generated app
         # (e.g., recovered after a non-preview error) and no new edit prompt was supplied,
@@ -2729,6 +2906,7 @@ async def _run_autonomous_build_task(
                     brief_input = project.model_dump()
                     brief_job = asyncio.create_task(asyncio.to_thread(
                         compile_12_section_brief, project.model_copy(deep=True)))
+                release_read(db)
                 result, generation_resumed = await _generate_with_timeout_recovery(
                     prompt=prompt,
                     build_id=target_build_id,
@@ -2819,6 +2997,7 @@ async def _run_autonomous_build_task(
                 file_count=len(generated_files),
                 build_id=resolved_build_id,
             )
+            release_read(db)
             try:
                 if spec and starters.eligible(project, user_message, agent_mode, preferred_model) == spec:
                     project.sections = starters.brief(spec, BRIEF_SECTIONS)
@@ -2920,8 +3099,12 @@ async def _run_autonomous_build_task(
                     file_count=len(build_record.files),
                     build_id=resolved_build_id,
                 )
+                release_read(db)
                 try:
-                    runtime_status = await asyncio.to_thread(supervisor.restart, resolved_build_id)
+                    runtime_status = await asyncio.to_thread(
+                        live_preview_manager.start, resolved_build_id,
+                        owner_id=preview_owner, force_restart=preview_attempt > 0,
+                    )
                     update_agent_task_status(
                         db,
                         task_id,
@@ -2936,6 +3119,10 @@ async def _run_autonomous_build_task(
                     )
                     if not (
                         runtime_status.get('running')
+                        and runtime_status.get('ready')
+                        and runtime_status.get('verified')
+                        and runtime_status.get('stage') == 'preview_ready'
+                        and (runtime_status.get('mode') != 'e2b_private_browser' or runtime_status.get('viewer_available'))
                         and runtime_status.get('workspace_synced')
                         and runtime_status.get('preview_healthy')
                         and 200 <= (runtime_status.get('preview_health_status') or 0) < 400
@@ -3004,13 +3191,22 @@ async def _run_autonomous_build_task(
         if is_task_cancelled(db, task_id):
             return
 
+        preview_finished = perf_counter()
+        if runtime_status:
+            update_agent_task_status(
+                db, task_id, status='TESTING', stage_code='preview_ready',
+                stage_label='Preview ready', message='Live preview ready. Checking requirements…',
+                build_id=resolved_build_id, file_count=len(build_record.files),
+            )
         verification_report: Optional[dict[str, Any]] = None
+        release_read(db)
         try:
             verification_report = await asyncio.to_thread(
                 run_engineering_verification,
                 db,
                 project,
                 build_id=resolved_build_id,
+                owner_id=preview_owner,
                 ensure_running=False,
             )
             ws_ver = AgentWorkspace(resolved_build_id, persist=True)
@@ -3034,7 +3230,9 @@ async def _run_autonomous_build_task(
         finished_at = perf_counter()
         timings_ms: dict[str, Any] = {
             'brief_wait': round((brief_finished - brief_started) * 1000),
-            'preview_and_repair': round((finished_at - preview_started) * 1000) if start_preview else 0,
+            'preview_and_repair': round((preview_finished - preview_started) * 1000) if start_preview else 0,
+            'verification_ms': round((finished_at - preview_finished) * 1000),
+            'worker_to_preview_ms': round((preview_finished - worker_started) * 1000) if runtime_status else None,
             'worker_total': round((finished_at - worker_started) * 1000),
             'generation_and_validation': round((validated_at - generation_started) * 1000),
             'sync_and_preview': round((finished_at - validated_at) * 1000),
@@ -3250,6 +3448,7 @@ async def api_autonomous_build(
         payload.start_preview,
         artifact,
         plan_md,
+        preview_owner=_resolve_terminal_owner(user, request),
         agent_mode=payload.agent_mode,
         preferred_model=payload.preferred_model,
     )
@@ -3455,6 +3654,7 @@ def api_compile_brief(
             detail='Approve or reject all AI assumptions in the Validation Gate first.',
         )
 
+    release_read(db)
     try:
         model_usage: list[str] = []
         project.sections = compile_12_section_brief(project, model_usage=model_usage)
@@ -3646,6 +3846,7 @@ def api_export_markdown(project_id: str, db: sqlite3.Connection = Depends(get_db
     project = get_project(db, project_id)
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
+    release_read(db)
     if not project.sections:
         try:
             project.sections = compile_12_section_brief(project)
@@ -3669,6 +3870,7 @@ def api_export_html(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     project = get_project(db, project_id)
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
+    release_read(db)
     if not project.sections:
         try:
             project.sections = compile_12_section_brief(project)
@@ -3685,6 +3887,7 @@ def api_export_pdf(project_id: str, db: sqlite3.Connection = Depends(get_db)):
     project = get_project(db, project_id)
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
+    release_read(db)
     if not project.sections:
         try:
             project.sections = compile_12_section_brief(project)
@@ -3740,6 +3943,7 @@ def api_run_project_verification(
     if not project:
         raise HTTPException(status_code=404, detail='Project brief not found')
     owner = _resolve_terminal_owner(user, request)
+    release_read(db)
     report = run_engineering_verification(
         db,
         project,
