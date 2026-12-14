@@ -4,6 +4,7 @@ import {
   Globe,
   Search,
   Settings,
+  ShieldCheck,
   UserCircle2,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
@@ -11,6 +12,8 @@ import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
 export default function ActivityBar() {
   const currentUser = useAppStore((s) => s.currentUser);
+  const activeProjectId = useAppStore((s) => s.activeProjectId);
+  const projects = useAppStore((s) => s.projects);
 
   const activeSidebar = useWorkbenchStore((s) => s.activeSidebar);
   const explorerVisible = useWorkbenchStore((s) => s.explorerVisible);
@@ -18,8 +21,12 @@ export default function ActivityBar() {
   const activeBuildId = useWorkbenchStore((s) => s.activeBuildId);
   const openSidebar = useWorkbenchStore((s) => s.openSidebar);
   const openPreview = useWorkbenchStore((s) => s.openPreview);
+  const openVerificationReport = useWorkbenchStore((s) => s.openVerificationReport);
   const openSettings = useWorkbenchStore((s) => s.openSettings);
   const setAuthModalOpen = useWorkbenchStore((s) => s.setAuthModalOpen);
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) || null;
+  const verificationActive = activeTabId.startsWith('verification:');
 
   const sidebarItems = [
     { id: 'explorer', label: 'Explorer (Files & Folders)', icon: Files },
@@ -79,6 +86,27 @@ export default function ActivityBar() {
             }`}
           >
             <Globe className="h-[21px] w-[21px]" strokeWidth={1.6} />
+          </span>
+        </button>
+
+        <button
+          type="button"
+          title="Engineering Verification & Traceability Report"
+          onClick={() =>
+            openVerificationReport(activeProject?.id || activeProjectId, activeProject?.title || 'Project')
+          }
+          className={`relative flex h-11 w-full items-center justify-center transition-colors ${
+            verificationActive
+              ? 'text-emerald-400 before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-r-full before:bg-emerald-400'
+              : 'text-[var(--bm-text-muted)] hover:text-[var(--bm-text-bright)]'
+          }`}
+        >
+          <span
+            className={`flex h-9 w-9 items-center justify-center rounded-[8px] transition-colors ${
+              verificationActive ? 'bg-emerald-500/15' : 'hover:bg-[var(--bm-hover)]/70'
+            }`}
+          >
+            <ShieldCheck className="h-[21px] w-[21px]" strokeWidth={1.6} />
           </span>
         </button>
       </div>
