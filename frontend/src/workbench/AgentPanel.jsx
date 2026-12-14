@@ -1,7 +1,5 @@
 import { isBareGreeting } from './fastIntent';
-import { useEffect, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
@@ -44,6 +42,8 @@ import {
 } from '../services/api';
 import AgentToolTrace from '../components/AgentToolTrace';
 import { getBuildStatusMessage, shouldShowBuildStatus } from './buildStatus';
+
+const MessageMarkdown = lazy(() => import('../components/MessageMarkdown'));
 
 const CONFIRM_RE =
   /^(y|yes|yep|yeah|ok|okay|sure|proceed|go ahead|looks good|approve|approved|build|build it|start|continue|confirm|confirmed|do it)[!. ]*$/i;
@@ -1391,7 +1391,9 @@ export default function AgentPanel({ onSwitchProject }) {
                 <AgentToolTrace toolTrace={msg.tool_trace} />
               )}
               <div className="markdown-body">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                <Suspense fallback={msg.content}>
+                  <MessageMarkdown>{msg.content}</MessageMarkdown>
+                </Suspense>
               </div>
             </div>
           )
