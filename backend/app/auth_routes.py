@@ -362,7 +362,14 @@ def logout_user(
                 (datetime.now(timezone.utc).isoformat(), session_id, user.id),
             )
             db.commit()
+    response.status_code = 204
     _clear_refresh_cookie(response)
+    try:
+        from .terminal_manager import terminal_manager
+
+        terminal_manager.close_user_sessions(user.id)
+    except Exception:
+        pass
     return response
 
 
