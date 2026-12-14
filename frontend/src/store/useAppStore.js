@@ -17,6 +17,7 @@ import {
   fetchSuggestedActionsRemote,
   fetchSystemCapabilities,
   getBackendBaseUrl,
+  loginAsGuestRemote,
   loginUserRemote,
   registerUserRemote,
   restoreAuthSessionRemote,
@@ -137,6 +138,13 @@ export const useAppStore = create(
 
       registerUser: async (payload, options = {}) => {
         const res = await registerUserRemote(payload, options);
+        setAuthTokens(res.access_token);
+        set({ currentUser: res.user });
+        return res.user;
+      },
+
+      continueAsGuest: async (options = {}) => {
+        const res = await loginAsGuestRemote(options);
         setAuthTokens(res.access_token);
         set({ currentUser: res.user });
         return res.user;
