@@ -348,9 +348,17 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
       fetching = true;
       fetchLivePreviewStatusRemote(targetBuildId)
         .then((liveSt) => {
-          if (active && liveSt?.stage && (!busy || liveSt.stage !== 'awaiting_execution')) {
+          // While a new Start/Retry request is in flight, ignore a previous failed snapshot
+          // from before this attempt began so the old red banner never flashes back.
+          if (
+            active &&
+            liveSt?.stage &&
+            !(busy && (liveSt.stage === 'awaiting_execution' || liveSt.stage === 'failed'))
+          ) {
             wb.setRuntimeStatus(liveSt);
-            if (liveSt.stage === 'failed' && liveSt.error) setError(liveSt.error);
+          } else if (active && !busy && liveSt?.stage === 'failed' && liveSt.error) {
+            wb.setRuntimeStatus(liveSt);
+            setError(liveSt.error);
           }
         })
         .catch(() => null)
