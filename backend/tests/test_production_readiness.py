@@ -290,6 +290,109 @@ class ProductionReadinessTests(unittest.TestCase):
             mgr.stop(bid)
             mock_release.assert_called_once_with(bid, 'owner-1')
 
+    def test_recursive_src_missing_dep_and_broken_relative_import_detection(self) -> None:
+        from app.workspace_detector import detect_workspace_launch_plan, find_broken_relative_imports
+
+        root = self._tmp / 'shopping-repro'
+        (root / 'src' / 'hooks').mkdir(parents=True)
+        (root / 'package.json').write_text(json.dumps({
+            'name': 'shopping',
+            'scripts': {'dev': 'vite'},
+            'dependencies': {'react': '^18.3.1', 'react-dom': '^18.3.1'},
+            'devDependencies': {'vite': '^5.4.11'},
+        }))
+        (root / 'index.html').write_text('<!doctype html><html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>')
+        (root / 'src' / 'main.tsx').write_text('import App from "./App"; console.log(App);')
+        (root / 'src' / 'App.tsx').write_text('import { Cart } from "./components/Cart"; export default function App(){ return null; }')
+        (root / 'src' / 'hooks' / 'useCart.ts').write_text('import axios from "axios";\nimport {\n  ShoppingBag,\n} from "lucide-react";\nexport const x = [axios, ShoppingBag];')
+
+        plan = detect_workspace_launch_plan(root, use_cache=False)
+        self.assertIsNotNone(plan.selected)
+        missing = plan.selected.missing_packages.get('.') or []
+        self.assertIn('axios', missing)
+        self.assertIn('lucide-react', missing)
+
+        broken = find_broken_relative_imports(root)
+        self.assertTrue(any('src/App.tsx' in b and './components/Cart' in b for b in broken), broken)
+
+    def test_preview_start_auto_repairs_vite_app_compile_error(self) -> None:
+        bid = 'build-static-dedup'
+        ws = coding_agent.AgentWorkspace(bid, persist=True)
+        ws.write_file('package.json', json.dumps({
+            'name': 'shopping',
+            'scripts': {'dev': 'vite'},
+            'dependencies': {'react': '^18.3.1', 'react-dom': '^18.3.1'},
+            'devDependencies': {'vite': '^5.4.11'},
+        }))
+        ws.write_file('index.html', '<!doctype html><html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>')
+        ws.write_file('src/main.tsx', 'import App from "./App"; console.log(App);')
+        ws.write_file('src/App.tsx', 'import { Missing } from "./components/Missing"; export default function App(){ return <Missing />; }')
+
+        # 1. Preflight auto-repair heals missing relative import BEFORE launching runtime (1 launch only!)
+        preflight_launches = 0
+
+        def fake_run_clean(sess, workspace, _chosen, _t0):
+            nonlocal preflight_launches
+            preflight_launches += 1
+            sess.frontend_port = 41235
+            sess.local_processes = [MagicMock(poll=MagicMock(return_value=None))]
+            sess.verified = True
+            sess.set_stage('preview_ready')
+
+        async def fake_preflight_repair(message, project_id=None, **kwargs):
+            self.assertIn('./components/Missing', message)
+            target_ws = coding_agent.AgentWorkspace(project_id, persist=True)
+            target_ws.write_file('src/App.tsx', 'export default function App(){ return <h1>Fixed Store</h1>; }')
+            return {'files': target_ws.list_files(), 'model_used': 'groq:test-repair', 'tool_trace': []}
+
+        mgr = live_preview.LivePreviewManager()
+        with (
+            patch('app.sandbox_runtime.runtime_isolation_status', return_value={
+                'e2b_configured': False,
+                'unsafe_local_dev_enabled': True,
+            }),
+            patch.object(mgr, '_run_local_preview', side_effect=fake_run_clean),
+            patch('app.coding_agent.answer_with_agent_async', new=AsyncMock(side_effect=fake_preflight_repair)),
+        ):
+            res = mgr.start(bid, owner_id='owner-1', auto_repair=True)
+
+        self.assertEqual(preflight_launches, 1)
+        self.assertTrue(res['ready'])
+        self.assertTrue(any('AI auto-repaired' in r for r in res['repairs_applied']))
+
+        # 2. Runtime auto-repair heals a syntax/runtime error caught in Chromium and relaunches cleanly
+        runtime_attempts = 0
+
+        def fake_run_runtime_err(sess, workspace, _chosen, _t0):
+            nonlocal runtime_attempts
+            runtime_attempts += 1
+            if runtime_attempts == 1:
+                raise RuntimeError('Interactive browser verification failed: Vite compile error: SyntaxError in src/App.tsx')
+            sess.frontend_port = 41236
+            sess.local_processes = [MagicMock(poll=MagicMock(return_value=None))]
+            sess.verified = True
+            sess.set_stage('preview_ready')
+
+        async def fake_runtime_repair(message, project_id=None, **kwargs):
+            self.assertIn('SyntaxError in src/App.tsx', message)
+            target_ws = coding_agent.AgentWorkspace(project_id, persist=True)
+            target_ws.write_file('src/App.tsx', 'export default function App(){ return <h1>Runtime Fixed</h1>; }')
+            return {'files': target_ws.list_files(), 'model_used': 'groq:test-repair', 'tool_trace': []}
+
+        with (
+            patch('app.sandbox_runtime.runtime_isolation_status', return_value={
+                'e2b_configured': False,
+                'unsafe_local_dev_enabled': True,
+            }),
+            patch.object(mgr, '_run_local_preview', side_effect=fake_run_runtime_err),
+            patch('app.coding_agent.answer_with_agent_async', new=AsyncMock(side_effect=fake_runtime_repair)),
+        ):
+            res2 = mgr.start(bid, owner_id='owner-1', force_restart=True, auto_repair=True)
+
+        self.assertEqual(runtime_attempts, 2)
+        self.assertTrue(res2['ready'])
+        self.assertTrue(any('AI auto-repaired' in r for r in res2['repairs_applied']))
+
 
 if __name__ == '__main__':
     unittest.main()
