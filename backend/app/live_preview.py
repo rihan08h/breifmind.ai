@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import inspect
 import json
 import logging
 import os
@@ -68,7 +69,7 @@ logger = logging.getLogger('briefmind.live_preview')
 VIEWER_CONTROLLER_PORT = 9223
 PREVIEW_BROWSER_SCRIPT_PATH = Path(__file__).resolve().parent / 'preview_browser.mjs'
 MAX_RELAY_CLIENT_BYTES = 16 * 1024
-MAX_RELAY_FRAME_BYTES = 512 * 1024
+MAX_RELAY_FRAME_BYTES = 640 * 1024  # 450 KiB JPEG after base64 and JSON encoding
 
 ALLOWED_INPUT_TYPES = frozenset({
     'click', 'mousedown', 'mouseup', 'mousemove', 'wheel',
@@ -383,7 +384,7 @@ class ManagedPreviewSession:
                 self.mode == 'e2b_private_browser'
                 and is_running
                 and bool(self.viewer_host)
-                and self.stage in ('preview_ready', 'rendering_application', 'running_functional_checks')
+                and is_ready
             ),
             'viewer_ws_path': f'/api/agent/builds/{self.build_id}/preview/viewer',
             'preview_url': f'/api/agent/builds/{self.build_id}/preview/',
@@ -466,7 +467,8 @@ class LivePreviewManager:
             status, _, body, _ = _http_get_once(url, headers=headers, timeout=3.0, bypass_env_proxy=False)
             if status == 200:
                 try:
-                    return bool(json.loads(body).get('ok'))
+                    data = json.loads(body)
+                    return bool(data.get('ok') and data.get('verified'))
                 except Exception:
                     return False
             return False
@@ -558,8 +560,15 @@ class LivePreviewManager:
                 status_payload['reused'] = True
                 return status_payload
 
-            # Stop only prior managed preview processes (NEVER kills open terminal PTYs!)
-            self.stop(build_id)
+            # Stop only prior managed preview processes without destroying the shared E2B sandbox
+            # when restarting an E2B preview for the same owner (preserves VM + installed node_modules!).
+            preserve_e2b_sandbox = bool(
+                existing is not None
+                and existing.owner_id == owner_id
+                and target_mode in ('e2b_proxy', 'e2b_private_browser')
+                and existing.mode in ('e2b_proxy', 'e2b_private_browser')
+            )
+            self.stop(build_id, release_lease=not preserve_e2b_sandbox)
 
             sess = ManagedPreviewSession(
                 build_id=build_id,
@@ -752,6 +761,13 @@ print('NONE')
         sess.set_stage('installing_dependencies')
         t_inst = time.perf_counter()
 
+        # Workspace installs can write to the same node_modules and lockfile.
+        try:
+            manifest = json.loads((ws.root / 'package.json').read_text(encoding='utf-8'))
+            shared = bool(isinstance(manifest, dict) and manifest.get('workspaces'))
+        except (OSError, ValueError):
+            shared = False
+        root_hash = compute_manifest_hash(ws.root) if shared else ''
         tasks: list[tuple[str, str, str, str, str]] = []  # (rel_dir, target_abs, manifest_hash, cmd, check_expr)
         seen_dirs: set[str] = set()
         for svc in chosen.services:
@@ -762,10 +778,10 @@ print('NONE')
                 local_dir = ws.root if rel_dir == '.' else (ws.root / rel_dir)
                 target_abs = E2B_WORKSPACE_PATH if rel_dir == '.' else f'{E2B_WORKSPACE_PATH}/{rel_dir}'
                 missing = chosen.missing_packages.get(rel_dir) or []
-                m_hash = compute_manifest_hash(local_dir, missing)
+                m_hash = root_hash + compute_manifest_hash(local_dir, missing)
                 cmd = install_command_for(svc.package_manager, local_dir)
                 if missing and svc.package_manager == 'npm':
-                    cmd = f'{cmd} && npm install --no-audit --no-fund {" ".join(missing)}'
+                    cmd = f'{cmd} && npm install --no-audit --no-fund {shlex.join(missing)}'
                 # Determine key package verification check (supports hoisted npm workspaces too!)
                 if svc.kind.startswith('vite'):
                     key_check = f'([ -d "{target_abs}/node_modules/vite" ] || [ -d "{E2B_WORKSPACE_PATH}/node_modules/vite" ])'
@@ -800,8 +816,11 @@ print('NONE')
                 f'exit $rc'
                 f') & PID_{idx}=$!'
             )
-        for idx in range(len(tasks)):
-            shell_parts.append(f'wait $PID_{idx} || FAIL=1')
+            if shared:
+                shell_parts.append(f'wait $PID_{idx} || exit 1')
+        if not shared:
+            for idx in range(len(tasks)):
+                shell_parts.append(f'wait $PID_{idx} || FAIL=1')
         shell_parts.append('exit $FAIL')
 
         exit_code, raw_out, raw_err = _e2b_run(sandbox, '\n'.join(shell_parts), timeout=210)
@@ -850,11 +869,11 @@ print('NONE')
             duration_ms=sync_ms,
         )
 
-        # Ensure runtime helper dir owned by user (avoids Linux /tmp sticky-bit protected_regular errors on restart!)
-        _e2b_run(sandbox, 'mkdir -p /home/user/.briefmind-runtime', timeout=10)
-        # Stop ONLY stale managed preview process group (never touches user terminal PTYs or user processes!)
+        # Ensure runtime helper dir owned by user and stop ONLY stale managed preview process group
+        # in one command (never touches user terminal PTYs or user processes).
         _e2b_run(
             sandbox,
+            'mkdir -p /home/user/.briefmind-runtime && '
             'if [ -f /home/user/.briefmind-runtime/preview.pgid ]; then '
             'for p in $(cat /home/user/.briefmind-runtime/preview.pgid); do kill -TERM -$p 2>/dev/null || kill -TERM $p 2>/dev/null || true; done; '
             'rm -f /home/user/.briefmind-runtime/preview.pgid; fi',
@@ -1040,11 +1059,12 @@ raise SystemExit(1)
                 _e2b_run(sandbox, f'rm -f {vite_cfg_path}', timeout=5)
                 sandbox.files.write_files([{'path': vite_cfg_path, 'data': adapter_src.encode('utf-8')}])
                 # Resolve installed vite binary directly (supports both local frontend/node_modules and hoisted root node_modules)
+                vite_host = '127.0.0.1' if sess.mode == 'e2b_private_browser' else '0.0.0.0'
                 vite_launch = (
                     f'if [ -x "{fe_cwd}/node_modules/.bin/vite" ]; then VITE_BIN="{fe_cwd}/node_modules/.bin/vite"; '
                     f'elif [ -x "{E2B_WORKSPACE_PATH}/node_modules/.bin/vite" ]; then VITE_BIN="{E2B_WORKSPACE_PATH}/node_modules/.bin/vite"; '
                     f'else VITE_BIN="npx --no-install vite"; fi; '
-                    f'cd "{fe_cwd}" && $VITE_BIN --config {vite_cfg_path} --host 0.0.0.0 --port {fe_port} --strictPort'
+                    f'cd "{fe_cwd}" && $VITE_BIN --config {vite_cfg_path} --host {vite_host} --port {fe_port} --strictPort'
                 )
                 _, fe_start_out, _ = _e2b_run(
                     sandbox,
@@ -1066,9 +1086,10 @@ raise SystemExit(1)
             else:
                 sess.preview_base_path = ''
                 base_path = '/'
+                static_host = '127.0.0.1' if sess.mode == 'e2b_private_browser' else '0.0.0.0'
                 _, fe_start_out, _ = _e2b_run(
                     sandbox,
-                    f'setsid sh -lc "cd \\"{fe_cwd}\\" && python3 -m http.server {fe_port} --bind 0.0.0.0" '
+                    f'setsid sh -lc "cd \\"{fe_cwd}\\" && python3 -m http.server {fe_port} --bind {static_host}" '
                     f'> /home/user/.briefmind-runtime/frontend.log 2>&1 < /dev/null & pid=$!; echo $pid >> /home/user/.briefmind-runtime/preview.pgid; echo $pid',
                     timeout=15,
                 )
@@ -1306,53 +1327,75 @@ print(json.dumps({{
         # Private Browser Mode inside E2B (mandatory in production Render!)
         sess.set_stage('initializing_secure_browser')
         t_br = time.perf_counter()
-        _, pw_out, _ = _e2b_run(
-            sandbox,
-            'node -e "import(\'playwright\').then(() => console.log(\'OK\')).catch(() => import(\'playwright-core\').then(() => console.log(\'OK\')).catch(() => console.log(\'MISSING\')))"',
-            timeout=10,
-        )
-        pw_status = pw_out.strip()
-        if 'OK' not in pw_status:
-            if os.getenv('BRIEFMIND_ALLOW_BROWSER_COLD_INSTALL', '0').strip().lower() in ('1', 'true', 'yes'):
-                cold_rc, cold_out, cold_err = _e2b_run(
-                    sandbox,
-                    'mkdir -p /tmp/bm-pw && cd /tmp/bm-pw && npm install --no-audit --no-fund playwright-core && npx playwright-core install chromium',
-                    timeout=180,
-                )
-                if cold_rc != 0:
-                    err_txt = (cold_err or cold_out or '')[-300:]
-                    sess.record_check('interactive_browser', 'failed', detail=f'Playwright/Chromium cold install failed: {err_txt}')
-                    raise RuntimeError(
-                        'Private Browser Chromium/Playwright cold-start install failed in E2B sandbox. '
-                        'Configure a prebuilt E2B_PREVIEW_TEMPLATE_ID with Playwright + Chromium.'
+        if not getattr(runtime, '_playwright_verified', False):
+            pw_probe_js = (
+                "const fs=require('fs'),p=require('path');"
+                "for(const b of ['/opt/ms-playwright','/tmp/bm-pw/browsers','/home/user/.cache/ms-playwright','/root/.cache/ms-playwright']){if(!process.env.PLAYWRIGHT_BROWSERS_PATH&&fs.existsSync(b))process.env.PLAYWRIGHT_BROWSERS_PATH=b;}"
+                "const dirs=['/opt/briefmind-browser/node_modules','/tmp/bm-pw/node_modules',...(process.env.NODE_PATH||'').split(':').filter(Boolean),'/usr/local/lib/node_modules','/usr/lib/node_modules'];"
+                "let found=null;"
+                "for(const d of dirs){for(const m of ['playwright','playwright-core']){const t=p.join(d,m);if(!fs.existsSync(t))continue;try{const mod=require(t);if(mod&&mod.chromium&&fs.existsSync(mod.chromium.executablePath())){found=mod.chromium.executablePath();break;}}catch{}}if(found)break;}"
+                "if(!found){for(const m of ['playwright','playwright-core']){try{const mod=require(m);if(mod&&mod.chromium&&fs.existsSync(mod.chromium.executablePath())){found=mod.chromium.executablePath();break;}}catch{}}}"
+                "console.log(found?'OK:'+found:'MISSING');"
+            )
+            _, pw_out, _ = _e2b_run(
+                sandbox,
+                f'NODE_PATH=/opt/briefmind-browser/node_modules:/tmp/bm-pw/node_modules:$(npm root -g 2>/dev/null) node -e {shlex.quote(pw_probe_js)}',
+                timeout=15,
+            )
+            pw_status = pw_out.strip()
+            if not pw_status.startswith('OK:'):
+                if os.getenv('BRIEFMIND_ALLOW_BROWSER_COLD_INSTALL', '0').strip().lower() in ('1', 'true', 'yes'):
+                    cold_rc, cold_out, cold_err = _e2b_run(
+                        sandbox,
+                        'mkdir -p /tmp/bm-pw/browsers && cd /tmp/bm-pw && '
+                        'PLAYWRIGHT_BROWSERS_PATH=/tmp/bm-pw/browsers npm install --no-audit --no-fund playwright-core && '
+                        'PLAYWRIGHT_BROWSERS_PATH=/tmp/bm-pw/browsers npx playwright-core install chromium && '
+                        '(sudo PLAYWRIGHT_BROWSERS_PATH=/tmp/bm-pw/browsers npx playwright-core install-deps chromium 2>/dev/null || true)',
+                        timeout=240,
                     )
-            else:
-                sess.record_check(
-                    'interactive_browser',
-                    'failed',
-                    detail='Playwright/Chromium runtime is not installed in this E2B template.',
-                )
-                raise RuntimeError(
-                    'Private Browser Chromium/Playwright runtime is not installed in the E2B sandbox. '
-                    'Configure E2B_PREVIEW_TEMPLATE_ID with a prebuilt Playwright + Chromium template '
-                    '(or set BRIEFMIND_ALLOW_BROWSER_COLD_INSTALL=1 for cold install).'
-                )
+                    if cold_rc != 0:
+                        err_txt = (cold_err or cold_out or '')[-300:]
+                        sess.record_check('interactive_browser', 'failed', detail=f'Playwright/Chromium cold install failed: {err_txt}')
+                        raise RuntimeError(
+                            'Private Browser Chromium/Playwright cold-start install failed in E2B sandbox. '
+                            'Configure a prebuilt E2B_PREVIEW_TEMPLATE_ID with Playwright + Chromium.'
+                        )
+                else:
+                    sess.record_check(
+                        'interactive_browser',
+                        'failed',
+                        detail='Playwright/Chromium runtime is not installed in this E2B template.',
+                    )
+                    raise RuntimeError(
+                        'Private Browser Chromium/Playwright runtime is not installed in the E2B sandbox. '
+                        'Configure E2B_PREVIEW_TEMPLATE_ID with a prebuilt Playwright + Chromium template '
+                        '(or set BRIEFMIND_ALLOW_BROWSER_COLD_INSTALL=1 for cold install).'
+                    )
+            setattr(runtime, '_playwright_verified', True)
 
         controller_bytes = PREVIEW_BROWSER_SCRIPT_PATH.read_bytes()
         viewer_script_path = '/home/user/.briefmind-runtime/preview-browser.mjs'
-        _e2b_run(sandbox, f'rm -f {viewer_script_path}', timeout=5)
-        sandbox.files.write_files([{'path': viewer_script_path, 'data': controller_bytes}])
+        if not getattr(runtime, '_viewer_script_synced', False):
+            sandbox.files.write_files([{'path': viewer_script_path, 'data': controller_bytes}])
+            setattr(runtime, '_viewer_script_synced', True)
         sess.viewer_port = VIEWER_CONTROLLER_PORT
         target_loopback_url = f'http://127.0.0.1:{target_port}/'
-        api_check = verified_api_path or ''
-        node_path_env = 'NODE_PATH=/tmp/bm-pw/node_modules:$(npm root -g 2>/dev/null)'
+        api_check = verified_api_path if (backend_svc is not None and (verified_api_path or '').startswith('/api/')) else ''
+        node_path_env = 'NODE_PATH=/opt/briefmind-browser/node_modules:/tmp/bm-pw/node_modules:$(npm root -g 2>/dev/null)'
+        browsers_env = (
+            'PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-'
+            '$(if [ -d /opt/ms-playwright ]; then echo /opt/ms-playwright; '
+            'elif [ -d /tmp/bm-pw/browsers ]; then echo /tmp/bm-pw/browsers; fi)}'
+        )
+        launch = (
+            f'{node_path_env} {browsers_env} BRIEFMIND_VIEWER_PORT={VIEWER_CONTROLLER_PORT} '
+            f'BRIEFMIND_PREVIEW_TARGET_URL={shlex.quote(target_loopback_url)} '
+            f'BRIEFMIND_VIEWER_SECRET={shlex.quote(sess.viewer_secret)} '
+            f'BRIEFMIND_API_CHECK_PATH={shlex.quote(api_check)} node {viewer_script_path}'
+        )
         _e2b_run(
             sandbox,
-            f'setsid sh -lc "{node_path_env} BRIEFMIND_VIEWER_PORT={VIEWER_CONTROLLER_PORT} '
-            f'BRIEFMIND_PREVIEW_TARGET_URL={target_loopback_url} '
-            f'BRIEFMIND_VIEWER_SECRET={sess.viewer_secret} '
-            f'BRIEFMIND_API_CHECK_PATH={api_check} '
-            f'node {viewer_script_path}" '
+            f'setsid sh -lc {shlex.quote(launch)} '
             f'> /home/user/.briefmind-runtime/viewer.log 2>&1 < /dev/null & echo $! >> /home/user/.briefmind-runtime/preview.pgid',
             timeout=15,
         )
@@ -1378,7 +1421,7 @@ print(json.dumps({{
                 if data.get('stage') == 'viewer_error':
                     last_viewer_err = data.get('error') or 'Chromium viewer crashed during initialization'
                     break
-                if data.get('ok'):
+                if data.get('ok') and data.get('stage') in ('app_verified', 'viewer_ready'):
                     viewer_payload = data
                     break
             elif err:
@@ -1726,7 +1769,7 @@ print(json.dumps({{
                 pass
         sess.local_temp_files.clear()
 
-    def _cleanup_failed_session(self, sess: ManagedPreviewSession) -> None:
+    def _cleanup_failed_session(self, sess: ManagedPreviewSession, *, release_lease: bool = True) -> None:
         if sess.mode in ('e2b_proxy', 'e2b_private_browser') and sess.shared_runtime and sess.shared_runtime.sandbox is not None:
             try:
                 _e2b_run(
@@ -1738,18 +1781,19 @@ print(json.dumps({{
                 )
             except Exception:
                 pass
-            terminal_manager.release_preview_lease(sess.build_id, sess.owner_id)
+            if release_lease:
+                terminal_manager.release_preview_lease(sess.build_id, sess.owner_id)
         else:
             self._terminate_local(sess)
 
-    def stop(self, build_id: str) -> dict[str, Any]:
+    def stop(self, build_id: str, *, release_lease: bool = True) -> dict[str, Any]:
         """Stop ONLY the managed preview process group without killing open terminal PTYs."""
         with self._build_lock(build_id):
             with self._lock:
                 sess = self._sessions.pop(build_id, None)
             if sess is None:
                 return self.status(build_id)
-            self._cleanup_failed_session(sess)
+            self._cleanup_failed_session(sess, release_lease=release_lease)
             return self.status(build_id)
 
     def get_proxy_target_and_headers(self, build_id: str) -> tuple[Optional[str], dict[str, str]]:
@@ -1783,8 +1827,9 @@ async def handle_preview_viewer_websocket(websocket: Any, build_id: str) -> None
 
     await websocket.accept()
     query_ticket = websocket.query_params.get('ticket') or ''
+    client_id = (websocket.query_params.get('client_id') or websocket.headers.get('x-briefmind-client-id') or '').strip() or None
     if query_ticket:
-        owner_id, close_code, close_reason = verify_and_consume_terminal_ticket(query_ticket, build_id)
+        owner_id, close_code, close_reason = verify_and_consume_terminal_ticket(query_ticket, build_id, client_id=client_id)
     else:
         try:
             raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
@@ -1792,9 +1837,12 @@ async def handle_preview_viewer_websocket(websocket: Any, build_id: str) -> None
             if not isinstance(auth_msg, dict) or auth_msg.get('type') != 'auth':
                 await websocket.close(code=4401, reason='Auth frame required.')
                 return
+            if auth_msg.get('client_id'):
+                client_id = str(auth_msg['client_id']).strip() or client_id
             owner_id, close_code, close_reason = verify_and_consume_terminal_ticket(
                 str(auth_msg.get('ticket') or ''),
                 build_id,
+                client_id=client_id,
             )
         except Exception:
             await websocket.close(code=4401, reason='Authentication failed.')
@@ -1806,7 +1854,7 @@ async def handle_preview_viewer_websocket(websocket: Any, build_id: str) -> None
         return
 
     sess = live_preview_manager.get(build_id)
-    if sess is None or sess.owner_id != owner_id or not sess.running or not sess.viewer_host:
+    if sess is None or sess.owner_id != owner_id or not sess.running or not sess.verified or sess.stage != 'preview_ready' or not sess.viewer_host:
         await websocket.send_json({
             'type': 'error',
             'code': 4404,
@@ -1821,14 +1869,22 @@ async def handle_preview_viewer_websocket(websocket: Any, build_id: str) -> None
         upstream_headers['e2b-traffic-access-token'] = sess.viewer_token
 
     try:
+        ws_connect_kwargs: dict[str, Any] = {
+            'ssl': ssl.create_default_context(),
+            'max_size': MAX_RELAY_FRAME_BYTES,
+            'open_timeout': 15.0,
+            'ping_interval': 20.0,
+            'ping_timeout': 20.0,
+            'compression': None,
+        }
+        sig_params = inspect.signature(websockets.connect).parameters
+        if 'additional_headers' in sig_params:
+            ws_connect_kwargs['additional_headers'] = upstream_headers
+        else:
+            ws_connect_kwargs['extra_headers'] = upstream_headers
         async with websockets.connect(
             upstream_url,
-            additional_headers=upstream_headers,
-            ssl=ssl.create_default_context(),
-            max_size=MAX_RELAY_FRAME_BYTES,
-            open_timeout=15.0,
-            ping_interval=20.0,
-            ping_timeout=20.0,
+            **ws_connect_kwargs,
         ) as upstream_ws:
             async def client_to_upstream() -> None:
                 while True:
@@ -1841,6 +1897,8 @@ async def handle_preview_viewer_websocket(websocket: Any, build_id: str) -> None
                         continue
                     if not isinstance(msg, dict) or msg.get('type') not in ALLOWED_INPUT_TYPES:
                         continue
+                    if sess.shared_runtime:
+                        sess.shared_runtime.touch()
                     await upstream_ws.send(json.dumps(msg))
 
             async def upstream_to_client() -> None:
@@ -1853,17 +1911,22 @@ async def handle_preview_viewer_websocket(websocket: Any, build_id: str) -> None
 
             c2u = asyncio.create_task(client_to_upstream())
             u2c = asyncio.create_task(upstream_to_client())
-            done, pending = await asyncio.wait({c2u, u2c}, return_when=asyncio.FIRST_COMPLETED)
-            for t in pending:
-                t.cancel()
-            for t in done:
-                t.exception()
+            try:
+                done, _ = await asyncio.wait({c2u, u2c}, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+                if u2c in done:
+                    await websocket.close(code=1011, reason='Viewer stream ended.')
+            finally:
+                c2u.cancel()
+                u2c.cancel()
+                await asyncio.gather(c2u, u2c, return_exceptions=True)
     except WebSocketDisconnect:
         pass
     except Exception as exc:
-        logger.debug('Private browser relay ended for %s: %s', build_id, exc)
+        logger.warning('Private browser relay ended for %s: %s', build_id, type(exc).__name__)
         try:
-            await websocket.send_json({'type': 'error', 'message': 'Private browser viewer disconnected.'})
+            await websocket.close(code=1011, reason='Private browser viewer disconnected.')
         except Exception:
             pass
     finally:

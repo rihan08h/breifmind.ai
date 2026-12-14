@@ -9,7 +9,12 @@
  */
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import { URL } from 'node:url';
+
+const require = createRequire(import.meta.url);
 
 const VIEWER_PORT = Number(process.env.BRIEFMIND_VIEWER_PORT || 9223);
 const TARGET_URL = process.env.BRIEFMIND_PREVIEW_TARGET_URL || 'http://127.0.0.1:5173/';
@@ -38,8 +43,49 @@ let lastVerification = {
 const pageErrors = [];
 const failedAssets = [];
 
+function ensureBrowsersPath() {
+  if (process.env.PLAYWRIGHT_BROWSERS_PATH && fs.existsSync(process.env.PLAYWRIGHT_BROWSERS_PATH)) {
+    return;
+  }
+  for (const candidate of ['/opt/ms-playwright', '/tmp/bm-pw/browsers', '/home/user/.cache/ms-playwright', '/root/.cache/ms-playwright']) {
+    if (fs.existsSync(candidate)) {
+      process.env.PLAYWRIGHT_BROWSERS_PATH = candidate;
+      return;
+    }
+  }
+}
+
 async function loadPlaywright() {
+  ensureBrowsersPath();
+  const searchDirs = [
+    '/opt/briefmind-browser/node_modules',
+    '/tmp/bm-pw/node_modules',
+    ...(process.env.NODE_PATH ? process.env.NODE_PATH.split(':').filter(Boolean) : []),
+    '/usr/local/lib/node_modules',
+    '/usr/lib/node_modules',
+  ];
+
+  // Note: Node ESM `import()` ignores NODE_PATH, so resolve via createRequire across known template/install dirs first.
+  for (const dir of searchDirs) {
+    for (const modName of ['playwright', 'playwright-core']) {
+      const target = path.join(dir, modName);
+      if (!fs.existsSync(target)) continue;
+      try {
+        const mod = require(target);
+        if (mod?.chromium) return mod.chromium;
+      } catch {
+        // Try next candidate
+      }
+    }
+  }
+
   for (const modName of ['playwright', 'playwright-core']) {
+    try {
+      const mod = require(modName);
+      if (mod?.chromium) return mod.chromium;
+    } catch {
+      // Try ESM fallback
+    }
     try {
       const mod = await import(modName);
       if (mod?.chromium) return mod.chromium;
@@ -72,7 +118,7 @@ async function initBrowser() {
   await page.route('**/*', (route) => {
     const reqUrl = route.request().url();
     if (
-      reqUrl.startsWith(ALLOWED_ORIGIN) ||
+      new URL(reqUrl).origin === ALLOWED_ORIGIN ||
       reqUrl.startsWith('data:') ||
       reqUrl.startsWith('blob:') ||
       reqUrl.startsWith('about:')
@@ -100,7 +146,17 @@ async function initBrowser() {
 
   stage = 'loading_app';
   await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
-  await page.waitForTimeout(500);
+  // Wait briefly for SPA hydration only until DOM content is present (static apps proceed immediately).
+  await page
+    .waitForFunction(
+      () => {
+        const textLen = (document.body?.innerText || '').trim().length;
+        const root = document.querySelector('#root, #app, main, [data-reactroot]');
+        return textLen > 0 || (root ? root.children.length > 0 : false);
+      },
+      { timeout: 600 }
+    )
+    .catch(() => null);
   await runVerification();
   stage = lastVerification.verified ? 'app_verified' : 'viewer_ready';
 }
@@ -291,8 +347,8 @@ function sendWsJson(socket, obj) {
   socket.write(Buffer.concat([header, payload]));
 }
 
-function attachWsClient(socket) {
-  let buffer = Buffer.alloc(0);
+function attachWsClient(socket, initialHead = null) {
+  let buffer = initialHead && initialHead.length ? Buffer.from(initialHead) : Buffer.alloc(0);
   let busyFrame = false;
   let closed = false;
   let awaitingAck = false;
@@ -363,8 +419,9 @@ function attachWsClient(socket) {
         return;
       }
       if (opcode === 0x9) {
-        // Pong
-        socket.write(Buffer.from([0x8a, 0x00]));
+        // RFC 6455 Pong must echo the Ping payload bytes (bounded to <=125 bytes per spec).
+        const pongPayload = data.subarray(0, 125);
+        socket.write(Buffer.concat([Buffer.from([0x8a, pongPayload.length]), pongPayload]));
         continue;
       }
       if (opcode === 0x1) {
@@ -414,9 +471,9 @@ function attachWsClient(socket) {
 }
 
 function authorized(req) {
-  if (!VIEWER_SECRET) return true;
+  if (!VIEWER_SECRET) return false;
   const supplied = String(req.headers['x-briefmind-viewer-secret'] || '');
-  if (supplied.length !== VIEWER_SECRET.length) return false;
+  if (Buffer.byteLength(supplied) !== Buffer.byteLength(VIEWER_SECRET)) return false;
   return crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(VIEWER_SECRET));
 }
 
@@ -430,7 +487,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
-        ok: Boolean(page),
+        ok: Boolean(page) && ['app_verified', 'viewer_ready'].includes(stage),
         stage,
         error: lastError,
         verified: lastVerification.verified,
@@ -450,7 +507,7 @@ const server = http.createServer(async (req, res) => {
   res.end('Not found');
 });
 
-server.on('upgrade', (req, socket) => {
+server.on('upgrade', (req, socket, head) => {
   if (!authorized(req) || !req.url?.startsWith('/viewer')) {
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
     socket.destroy();
@@ -472,7 +529,7 @@ server.on('upgrade', (req, socket) => {
       'Connection: Upgrade\r\n' +
       `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
-  attachWsClient(socket);
+  attachWsClient(socket, head);
 });
 
 server.listen(VIEWER_PORT, '0.0.0.0', async () => {

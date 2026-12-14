@@ -351,6 +351,26 @@ def _check_missing_manifest_deps(manifest_dir: Path, pkg: dict[str, Any], entry_
     return sorted(used - declared)
 
 
+_SERVER_JS_RE = re.compile(
+    r"\.listen\s*\(|createServer\s*\(|require\(\s*['\"](?:express|http|https|fastify|koa|@hapi/hapi)['\"]\s*\)"
+    r"|from\s+['\"](?:express|http|https|fastify|koa|node:http)['\"]"
+)
+_BROWSER_JS_RE = re.compile(r'\b(?:document|window|localStorage|navigator)\s*\.')
+
+
+def _is_browser_only_script(root: Path, html_path: Path, rel: str) -> bool:
+    """True when `rel` is DOM code referenced by the HTML page and has no server code."""
+    try:
+        js = (root / rel).read_text(encoding='utf-8', errors='ignore')[:200_000]
+        html = html_path.read_text(encoding='utf-8', errors='ignore')[:200_000]
+    except OSError:
+        return False
+    if _SERVER_JS_RE.search(js) or not _BROWSER_JS_RE.search(js):
+        return False
+    name = re.escape(rel.replace('\\', '/').lstrip('./'))
+    return bool(re.search(r'<script[^>]+src=["\']\.?/?' + name + r'["\'?#]', html, re.I))
+
+
 def _find_node_entrypoint(directory: Path, pkg: Optional[dict[str, Any]]) -> Optional[str]:
     scripts = (pkg or {}).get('scripts') or {}
     for key in ('start', 'dev'):
@@ -983,12 +1003,33 @@ def detect_workspace_launch_plan(
 
     # 5. Inspect standalone root Node/Express server
     root_node_entry = _find_node_entrypoint(workspace_root, root_pkg)
+    # Browser apps often have an app.js plus "npx serve ." in package.json.
+    # A static file server is a launch convenience for the HTML, not a second app.
+    launch_scripts = [v.strip() for k in ('start', 'dev')
+                      if isinstance((v := root_scripts.get(k)), str) and v.strip()]
+    # A "node app.js" script whose app.js is DOM code loaded by index.html would crash
+    # in Node (document is not defined). Treat it as the static site's browser script.
+    browser_entry = bool(
+        root_node_entry and root_html.is_file()
+        and _is_browser_only_script(workspace_root, root_html, root_node_entry)
+    )
+    static_launch = browser_entry or bool(
+        root_html.is_file() and not _html_uses_jsx_or_vite_entry(root_html)
+        and (not root_node_entry or root_node_entry in ('app.js', 'index.js', 'src/index.js'))
+        and launch_scripts
+        and all(
+            re.fullmatch(r'(?:npx\s+)?(?:serve|http-server|live-server)(?:\s+[-.\w /:=$]+)?', cmd)
+            or (cmd.startswith('node -e ') and 'fs.readFile(f,' in cmd and 'index.html' in cmd)
+            for cmd in launch_scripts
+        )
+    )
     root_has_node_script = (
         isinstance(root_scripts.get('start'), str)
         or isinstance(root_scripts.get('dev'), str)
     )
     if (
         not root_is_workspace_monorepo
+        and not static_launch
         and not _is_vite_manifest(workspace_root, root_pkg)
         and not _is_nextjs_manifest(root_pkg)
         and (

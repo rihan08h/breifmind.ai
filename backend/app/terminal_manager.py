@@ -791,6 +791,7 @@ class SharedBuildRuntime:
     preview_active: bool = False
     created_at: float = field(default_factory=time.monotonic)
     last_activity_at: float = field(default_factory=time.monotonic)
+    last_renewal: float = field(default_factory=time.monotonic)
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def touch(self) -> None:
@@ -800,6 +801,7 @@ class SharedBuildRuntime:
         if self.runtime_kind == 'e2b' and self.sandbox is not None:
             try:
                 self.sandbox.set_timeout(timeout_seconds)
+                self.last_renewal = time.monotonic()
                 return True
             except Exception:
                 logger.debug('Could not renew E2B timeout for build %s; sandbox may have expired.', self.build_id)
@@ -935,7 +937,7 @@ class TerminalSession:
 
     @staticmethod
     def _enqueue_bounded(att: _WsAttachment, frame: Optional[dict[str, Any]]) -> None:
-        if att.closed:
+        if att.closed and (not frame or frame.get('type') not in ('superseded', 'exit')):
             return
         try:
             att.queue.put_nowait(frame)
@@ -1542,9 +1544,14 @@ class TerminalSessionManager:
 
             # Build session shell holder first so PTY callbacks wire cleanly into it.
             session_box: list[TerminalSession] = []
+            startup_lock = threading.Lock()
+            initial_output = ScrollbackRing(max_bytes=DEFAULT_SCROLLBACK_BYTES)
 
             def _on_out(text: str) -> None:
-                if session_box:
+                with startup_lock:
+                    if not session_box:
+                        initial_output.append(text)
+                        return
                     session_box[0]._on_output(text)
 
             def _on_exit(code: Optional[int]) -> None:
@@ -1611,7 +1618,10 @@ class TerminalSessionManager:
                 cols=cols,
                 rows=rows,
             )
-            session_box.append(session)
+            with startup_lock:
+                session_box.append(session)
+                for _, text in initial_output.since(0):
+                    session._on_output(text)
             with self._lock:
                 self._sessions[session_id] = session
                 runtime.terminal_session_ids.add(session_id)
@@ -1730,6 +1740,15 @@ class TerminalSessionManager:
         while not self._stop_reaper.wait(30.0):
             try:
                 self.reap_expired_sessions()
+                # One renewal per shared sandbox, never one network request per keystroke.
+                with self._lock:
+                    active = {id(s.runtime): s.runtime for s in self._sessions.values()
+                              if s.alive and s._attachment and not s._attachment.closed}
+                    active.update({id(rt): rt for rt in self._runtimes.values()
+                                   if rt.preview_active and time.monotonic() - rt.last_activity_at < 90})
+                for rt in active.values():
+                    if rt.runtime_kind == 'e2b' and time.monotonic() - rt.last_renewal > 300:
+                        rt.renew_e2b_lease()
             except Exception:
                 logger.debug('Terminal reaper cycle error.', exc_info=True)
 
@@ -2099,13 +2118,12 @@ async def handle_terminal_websocket(websocket: Any, build_id: str) -> None:
                 'max_sessions': owner_summary['max_sessions'],
                 'banner': banner,
             })
-            if reattached:
-                missed = session.scrollback.since(last_seq)
-                if missed:
-                    await websocket.send_json({
-                        'type': 'replay',
-                        'chunks': [{'seq': seq, 'data': txt} for seq, txt in missed],
-                    })
+            missed = session.scrollback.since(last_seq if reattached else 0)
+            if missed:
+                await websocket.send_json({
+                    'type': 'replay',
+                    'chunks': [{'seq': seq, 'data': txt} for seq, txt in missed],
+                })
         else:
             await websocket.send_text(banner)
             if reattached:
