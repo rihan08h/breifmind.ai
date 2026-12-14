@@ -26,7 +26,7 @@ from .clarification_engine import (
     semantic_similarity,
 )
 from .coding_agent import AgentWorkspace
-from .database import ensure_db_initialized
+from .database import ensure_db_initialized, release_read
 from .intelligence import analyze_project_intelligence, build_dependency_graph
 from .live_preview import live_preview_manager
 from .repository import get_agent_build, list_agent_builds, now_iso
@@ -430,17 +430,21 @@ for r in routes[:8]:
 
 # Check if Playwright + Chromium is installed for full live DOM browser verification
 try:
-    import subprocess
+    import subprocess, os
+    env_pw = dict(os.environ)
+    env_pw["NODE_PATH"] = "/opt/briefmind-browser/node_modules:/tmp/bm-pw/node_modules:" + env_pw.get("NODE_PATH", "")
+    if not env_pw.get("PLAYWRIGHT_BROWSERS_PATH") and os.path.isdir("/opt/ms-playwright"):
+        env_pw["PLAYWRIGHT_BROWSERS_PATH"] = "/opt/ms-playwright"
     chk = subprocess.run(
-        ["node", "-e", "require('playwright'); console.log('OK')"],
-        capture_output=True, text=True, timeout=5,
+        ["node", "-e", "const pw = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })(); console.log(pw && pw.chromium ? 'OK' : 'NO')"],
+        capture_output=True, text=True, timeout=5, env=env_pw,
     )
     if chk.returncode == 0 and "OK" in chk.stdout and fe_port:
         pw_js = r'''
-const { chromium } = require('playwright');
+const { chromium } = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })();
 (async () => {
   const url = process.argv[1];
-  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const consoleErrors = [];
   const pageErrors = [];
@@ -461,7 +465,7 @@ const { chromium } = require('playwright');
 '''
         run_pw = subprocess.run(
             ["node", "-e", pw_js, f"http://127.0.0.1:{fe_port}{base_path}"],
-            capture_output=True, text=True, timeout=25,
+            capture_output=True, text=True, timeout=25, env=env_pw,
         )
         parsed_pw = json.loads((run_pw.stdout or "").strip().splitlines()[-1])
         out["browser_automation"] = {
@@ -713,6 +717,9 @@ def run_engineering_verification(
         builds = list_agent_builds(db, linked_project_id=project.id)
         if builds:
             resolved_build_id = builds[0].id
+
+    # Release the pooled DB connection before workspace I/O, E2B startup, HTTP probes, or Playwright checks.
+    release_read(db)
 
     workspace: Optional[AgentWorkspace] = None
     revision_hash = ''
@@ -1164,6 +1171,9 @@ def analyze_change_impact(
         builds = list_agent_builds(db, linked_project_id=project.id)
         if builds:
             resolved_build_id = builds[0].id
+
+    # Release the pooled DB connection before workspace I/O, E2B startup, HTTP probes, or Playwright checks.
+    release_read(db)
 
     workspace = AgentWorkspace(resolved_build_id, persist=True) if resolved_build_id else None
     mappings, indexed_files = (
