@@ -523,7 +523,79 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS terminal_sessions (
+                session_id TEXT PRIMARY KEY,
+                build_id TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                runtime_kind TEXT NOT NULL,
+                sandbox_id TEXT,
+                pid INTEGER,
+                cwd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision_hash TEXT,
+                lease_owner TEXT,
+                lease_expires_at TEXT,
+                detached_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                metadata_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS workspace_launch_prefs (
+                build_id TEXT PRIMARY KEY,
+                revision_hash TEXT NOT NULL,
+                candidate_id TEXT NOT NULL,
+                updated_by TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS requirement_traceability (
+                project_id TEXT NOT NULL,
+                build_id TEXT NOT NULL,
+                requirement_id TEXT NOT NULL,
+                requirement_code TEXT NOT NULL,
+                topic_key TEXT,
+                acceptance_criteria_json TEXT NOT NULL,
+                linked_files_json TEXT NOT NULL,
+                test_cases_json TEXT NOT NULL,
+                verification_status TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, build_id, requirement_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS verification_runs (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                build_id TEXT,
+                revision_hash TEXT,
+                runtime_mode TEXT,
+                sandbox_id TEXT,
+                status TEXT NOT NULL,
+                requirement_coverage_pct REAL NOT NULL,
+                passed_count INTEGER NOT NULL,
+                failed_count INTEGER NOT NULL,
+                pending_count INTEGER NOT NULL,
+                deferred_count INTEGER NOT NULL,
+                report_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         conn.execute('CREATE INDEX IF NOT EXISTS idx_reviews_project_time ON requirement_reviews(project_id, created_at DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_traceability_project_build ON requirement_traceability(project_id, build_id)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_verification_runs_project_time ON verification_runs(project_id, created_at DESC)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_agent_builds_linked_project ON agent_builds(linked_project_id)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_agent_tasks_project_updated ON agent_tasks(project_id, updated_at DESC)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_agent_tasks_status_mode ON agent_tasks(status, mode)')
@@ -531,6 +603,8 @@ def init_db() -> None:
         conn.execute('CREATE INDEX IF NOT EXISTS idx_artifacts_project_created ON artifacts(project_id, created_at DESC)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_snapshots_build_created ON workspace_snapshots(build_id, created_at DESC)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_brief_versions_project_num ON brief_versions(project_id, version_number DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_terminal_sessions_build_owner ON terminal_sessions(build_id, owner_id)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_terminal_sessions_status ON terminal_sessions(status, detached_at)')
         conn.commit()
     _INITIALIZED_DATABASES.add(get_database_url() or get_db_path())
 
