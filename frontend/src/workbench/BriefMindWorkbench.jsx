@@ -12,6 +12,8 @@ import BottomPanel from './BottomPanel';
 import AgentPanel from './AgentPanel';
 import StatusBar from './StatusBar';
 import CommandPalette from './CommandPalette';
+import ProductModeView from './ProductModeView';
+import ManageTerminalsModal from '../components/ManageTerminalsModal';
 
 function NewProjectModal({ onClose, onCreated }) {
   const createEmptyProject = useAppStore((s) => s.createEmptyProject);
@@ -280,6 +282,15 @@ export default function BriefMindWorkbench() {
   const expireAuthSession = useAppStore((s) => s.expireAuthSession);
 
   const wb = useWorkbenchStore();
+  const [bottomPanelInitialized, setBottomPanelInitialized] = useState(
+    () => Boolean(useWorkbenchStore.getState().terminalVisible)
+  );
+
+  useEffect(() => {
+    if (wb.terminalVisible && !bottomPanelInitialized) {
+      setBottomPanelInitialized(true);
+    }
+  }, [wb.terminalVisible, bottomPanelInitialized]);
 
   const handleSwitchProject = useCallback(
     async (projectId) => {
@@ -442,57 +453,63 @@ export default function BriefMindWorkbench() {
       {/* Top Application Menu Bar */}
       <TopMenuBar onSwitchProject={handleSwitchProject} />
 
-      {/* Main Workbench Body */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Activity Bar */}
-        <ActivityBar />
+      {/* Main Workbench Body: Product Mode or Antigravity Developer Mode */}
+      {wb.uiMode === 'product' ? (
+        <ProductModeView onSwitchProject={handleSwitchProject} />
+      ) : (
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Left Activity Bar */}
+          <ActivityBar />
 
-        {/* Left Contextual Explorer */}
-        {wb.explorerVisible && (
-          <>
-            <Sidebar />
-            <div
-              onMouseDown={startResize('sidebar')}
-              title="Resize explorer"
-              className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--bm-accent)]/60"
+          {/* Left Contextual Explorer */}
+          {wb.explorerVisible && (
+            <>
+              <Sidebar />
+              <div
+                onMouseDown={startResize('sidebar')}
+                title="Resize explorer"
+                className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--bm-accent)]/60"
+              />
+            </>
+          )}
+
+          {/* Center Editor + Bottom Terminal Column */}
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            <EditorTabs />
+            <EditorArea
+              onCreateProject={() => wb.setNewProjectModalOpen(true)}
+              onSwitchProject={handleSwitchProject}
             />
-          </>
-        )}
+            {bottomPanelInitialized && (
+              <>
+                <div
+                  onMouseDown={startResize('terminal')}
+                  title="Resize terminal panel"
+                  className={`h-[3px] shrink-0 cursor-row-resize bg-transparent transition-colors hover:bg-[var(--bm-accent)]/60 ${
+                    wb.terminalVisible ? '' : 'hidden'
+                  }`}
+                />
+                <BottomPanel hidden={!wb.terminalVisible} />
+              </>
+            )}
+          </div>
 
-        {/* Center Editor + Bottom Terminal Column */}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          <EditorTabs />
-          <EditorArea
-            onCreateProject={() => wb.setNewProjectModalOpen(true)}
-            onSwitchProject={handleSwitchProject}
-          />
-          {wb.terminalVisible && (
+          {/* Right Persistent Antigravity Agent Panel */}
+          {wb.agentPanelVisible && (
             <>
               <div
-                onMouseDown={startResize('terminal')}
-                title="Resize terminal panel"
-                className="h-[3px] shrink-0 cursor-row-resize bg-transparent transition-colors hover:bg-[var(--bm-accent)]/60"
+                onMouseDown={startResize('agent')}
+                title="Resize agent panel"
+                className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--bm-accent)]/60"
               />
-              <BottomPanel />
+              <AgentPanel
+                key={activeProjectId || 'briefmind-no-project'}
+                onSwitchProject={handleSwitchProject}
+              />
             </>
           )}
         </div>
-
-        {/* Right Persistent Antigravity Agent Panel */}
-        {wb.agentPanelVisible && (
-          <>
-            <div
-              onMouseDown={startResize('agent')}
-              title="Resize agent panel"
-              className="w-[3px] shrink-0 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--bm-accent)]/60"
-            />
-            <AgentPanel
-              key={activeProjectId || 'briefmind-no-project'}
-              onSwitchProject={handleSwitchProject}
-            />
-          </>
-        )}
-      </div>
+      )}
 
       {/* Bottom Status Bar */}
       <StatusBar />
@@ -500,6 +517,23 @@ export default function BriefMindWorkbench() {
       {/* Overlays */}
       {wb.commandPaletteOpen && (
         <CommandPalette onSwitchProject={handleSwitchProject} />
+      )}
+      {wb.manageTerminalsOpen && (
+        <ManageTerminalsModal
+          onClose={() => wb.setManageTerminalsOpen(false)}
+          onReconnectSession={async (sess) => {
+            const build = useWorkbenchStore
+              .getState()
+              .builds.find((b) => b.id === sess.build_id);
+            if (build?.linked_project_id) {
+              await handleSwitchProject(build.linked_project_id);
+            } else if (sess.build_id) {
+              await useWorkbenchStore.getState().loadBuild(sess.build_id);
+            }
+            useWorkbenchStore.getState().setUiMode('developer');
+            useWorkbenchStore.getState().setActiveBottomTab('terminal');
+          }}
+        />
       )}
       {wb.authModalOpen && (
         <AuthScreen
