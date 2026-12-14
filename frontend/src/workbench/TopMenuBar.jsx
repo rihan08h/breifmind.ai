@@ -414,7 +414,32 @@ export default function TopMenuBar({ onSwitchProject }) {
           <Settings className="h-4 w-4" />
         </button>
 
-        {currentUser ? (
+        {currentUser && currentUser.id?.startsWith('usr-guest-') ? (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => wb.setAuthModalOpen(true)}
+              title="Guest session active — click to sign in or create a permanent account"
+              className="flex h-[30px] items-center gap-1.5 rounded-[7px] border border-[var(--bm-border-strong)] bg-[var(--bm-composer)] px-2.5 text-[12.5px] font-medium text-[var(--bm-text-bright)] transition-colors hover:bg-[var(--bm-hover)]"
+            >
+              <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-amber-300">
+                Guest
+              </span>
+              <span className="hidden sm:inline">Sign In</span>
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                await logoutUser();
+                useWorkbenchStore.getState().resetUserWorkspace();
+              }}
+              title="End guest session"
+              className="flex h-[30px] w-[30px] items-center justify-center rounded-[7px] border border-[var(--bm-border)] bg-[var(--bm-composer)] text-[var(--bm-text-muted)] transition-colors hover:border-[var(--bm-border-strong)] hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ) : currentUser ? (
           <button
             type="button"
             onClick={async () => {
