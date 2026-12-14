@@ -195,6 +195,20 @@ export async function loginUserRemote({ email, password }, options = {}) {
   );
 }
 
+export async function loginAsGuestRemote(options = {}) {
+  return withColdStartRetry(
+    async () => {
+      const res = await apiClient.post(
+        '/api/auth/guest',
+        {},
+        { timeout: TIMEOUT_AUTH_MS }
+      );
+      return res.data;
+    },
+    { onRetry: options?.onRetry }
+  );
+}
+
 export async function fetchCurrentUserRemote() {
   return withColdStartRetry(async () => {
     const res = await apiClient.get('/api/auth/me');
