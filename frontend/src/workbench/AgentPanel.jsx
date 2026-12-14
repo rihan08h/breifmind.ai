@@ -19,6 +19,7 @@ import {
   Paperclip,
   Play,
   Plus,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -28,6 +29,7 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
+  analyzeChangeImpactRemote,
   answerQuestionRemote,
   fetchProjectById,
   watchBuildFiles,
@@ -38,6 +40,7 @@ import {
   fetchAgentTaskRemote,
   fetchAgentTasksRemote,
   restartBuildProcessRemote,
+  runProjectVerificationRemote,
 } from '../services/api';
 import AgentToolTrace from '../components/AgentToolTrace';
 import { getBuildStatusMessage, shouldShowBuildStatus } from './buildStatus';
@@ -219,6 +222,7 @@ export default function AgentPanel({ onSwitchProject }) {
   const [lastModelUsed, setLastModelUsed] = useState('');
   const [lastFallbackFrom, setLastFallbackFrom] = useState('');
   const [lastSteps, setLastSteps] = useState([]);
+  const [pendingImpact, setPendingImpact] = useState(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const scrollRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -333,6 +337,7 @@ export default function AgentPanel({ onSwitchProject }) {
   useEffect(() => {
     pollAbortRef.current?.abort?.();
     setLastSteps([]);
+    setPendingImpact(null);
     setError('');
     setLastModelUsed('');
     setLastFallbackFrom('');
@@ -753,6 +758,54 @@ export default function AgentPanel({ onSwitchProject }) {
     }
   };
 
+  const executeTargetedCodeModification = async (text, targetBuild) => {
+    setBusy(true);
+    setBusyLabel('Applying targeted modification...');
+    setError('');
+    try {
+      wb.setRuntimeStatus(null);
+      const folderScopePrefix = wb.selectedFolder
+        ? `[Active Folder Scope: "${wb.selectedFolder}/" — ONLY modify or create files inside "${wb.selectedFolder}/" unless explicitly asked to edit outside it.]\n\n`
+        : '';
+      setWatchedBuild({ id: targetBuild, project: activeProject.id });
+      const result = await chatWithCodeAgentRemote({
+        message: `${folderScopePrefix}${text}`,
+        projectId: targetBuild,
+        linkedProjectId: activeProject.id,
+        preferredModel: effectivePreferredModel,
+        agentMode: wb.agentMode || 'planning',
+        history: wb.buildMessages.slice(-12).map((m) => ({
+          role: m.role,
+          content: m.content,
+        })),
+      });
+      if (result?.model_used) setLastModelUsed(result.model_used);
+      setLastFallbackFrom(result?.fallback_from || '');
+      const resolvedBuildId = result.project_id || result.build_id || targetBuild;
+      try {
+        const rt = await restartBuildProcessRemote(resolvedBuildId);
+        if (useAppStore.getState().activeProjectId === activeProject.id) {
+          wb.setRuntimeStatus(rt);
+        }
+      } catch {
+        // optional if preview was stopped
+      }
+      // Retest affected requirements after targeted modification
+      void runProjectVerificationRemote(activeProject.id, {
+        buildId: resolvedBuildId,
+        ensureRunning: false,
+      }).catch(() => null);
+      if (useAppStore.getState().activeProjectId !== activeProject.id) return;
+      await wb.loadBuild(resolvedBuildId, activeProject.id);
+    } catch (err) {
+      setError(getRequestError(err));
+    } finally {
+      setWatchedBuild(null);
+      setBusy(false);
+      setBusyLabel('');
+    }
+  };
+
   const handleSubmit = async (e) => {
     e?.preventDefault?.();
     const rawText = input.trim();
@@ -817,8 +870,7 @@ export default function AgentPanel({ onSwitchProject }) {
       }
 
       if (developmentReady && hasBuiltApp) {
-        setBusyLabel('Updating your application...');
-        wb.setRuntimeStatus(null);
+        setBusyLabel('Analyzing requirement & code change impact...');
         const currentBuild = wb.builds.find((b) => b.id === wb.activeBuildId);
         const validBuildId =
           currentBuild && currentBuild.linked_project_id === activeProject.id
@@ -827,34 +879,16 @@ export default function AgentPanel({ onSwitchProject }) {
         const targetBuild =
           validBuildId ||
           (await wb.ensureWorkspaceForProject(activeProject.id, activeProject.title))?.id;
-        const folderScopePrefix = wb.selectedFolder
-          ? `[Active Folder Scope: "${wb.selectedFolder}/" — ONLY modify or create files inside "${wb.selectedFolder}/" unless explicitly asked to edit outside it.]\n\n`
-          : '';
-        setWatchedBuild({ id: targetBuild, project: activeProject.id });
-        const result = await chatWithCodeAgentRemote({
-          message: `${folderScopePrefix}${text}`,
-          projectId: targetBuild,
-          linkedProjectId: activeProject.id,
-          preferredModel: effectivePreferredModel,
-          agentMode: wb.agentMode || 'planning',
-          history: wb.buildMessages.slice(-12).map((m) => ({
-            role: m.role,
-            content: m.content,
-          })),
-        });
-        if (result?.model_used) setLastModelUsed(result.model_used);
-        setLastFallbackFrom(result?.fallback_from || '');
-        const resolvedBuildId = result.project_id || result.build_id || targetBuild;
         try {
-          const rt = await restartBuildProcessRemote(resolvedBuildId);
-          if (useAppStore.getState().activeProjectId === activeProject.id) {
-            wb.setRuntimeStatus(rt);
+          const impact = await analyzeChangeImpactRemote(activeProject.id, text, targetBuild);
+          if (impact?.requires_approval) {
+            setPendingImpact({ text, targetBuild, impact });
+            return;
           }
         } catch {
-          // optional if preview was stopped
+          // Proceed directly if passive impact check is unavailable
         }
-        if (useAppStore.getState().activeProjectId !== activeProject.id) return;
-        await wb.loadBuild(resolvedBuildId, activeProject.id);
+        await executeTargetedCodeModification(text, targetBuild);
         return;
       }
 
@@ -1047,18 +1081,21 @@ export default function AgentPanel({ onSwitchProject }) {
         )}
 
         {/* Past Answered Clarification Turns */}
-        {answeredQuestions.map((q) => (
-          <div key={q.id} className="space-y-3">
-            <p className="px-0.5 text-[14px] leading-[1.68] text-[var(--bm-text)]">
-              {q.prompt}
-            </p>
-            {q.answer && (
-              <div className="rounded-[12px] border border-[var(--bm-border)] bg-[var(--bm-user-bubble)] px-4 py-3 text-[14px] leading-[1.6] text-[var(--bm-text-bright)]">
-                {q.answer}
-              </div>
-            )}
-          </div>
-        ))}
+        {answeredQuestions.map((q) => {
+          const answerText = q.selected_option || q.answer;
+          return (
+            <div key={q.id} className="space-y-3">
+              <p className="px-0.5 text-[14px] leading-[1.68] text-[var(--bm-text)]">
+                {q.prompt}
+              </p>
+              {answerText && (
+                <div className="rounded-[12px] border border-[var(--bm-border)] bg-[var(--bm-user-bubble)] px-4 py-3 text-[14px] leading-[1.6] text-[var(--bm-text-bright)]">
+                  {answerText}
+                </div>
+              )}
+            </div>
+          );
+        })}
 
         {/* Active Clarification Question Card */}
         {activeProject && activeQuestion && (
@@ -1176,24 +1213,117 @@ export default function AgentPanel({ onSwitchProject }) {
               </span>
             </div>
             {!applicationReady ? (
-              <button
-                type="button"
-                onClick={() => runAutonomousBuildFlow({ approveFirst: false })}
-                className="inline-flex items-center gap-2 rounded-[8px] bg-[var(--bm-accent)] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[var(--bm-accent-hover)]"
-              >
-                <Play className="h-3.5 w-3.5" />
-                Build Application
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => runAutonomousBuildFlow({ approveFirst: false })}
+                  className="inline-flex items-center gap-2 rounded-[8px] bg-[var(--bm-accent)] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[var(--bm-accent-hover)]"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Build Application
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    wb.openVerificationReport(activeProject.id, activeProject.title)
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-[8px] border border-[var(--bm-border-strong)] bg-[var(--bm-panel)] px-3 py-2 text-[12.5px] font-medium text-[var(--bm-text-bright)] hover:bg-[var(--bm-hover)]"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  Verification Report
+                </button>
+              </div>
             ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => wb.openPreview(wb.activeBuildId)}
+                  className="inline-flex items-center gap-2 rounded-[8px] bg-[var(--bm-accent)] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[var(--bm-accent-hover)]"
+                >
+                  <Globe className="h-4 w-4" />
+                  Open Live Preview
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    wb.openVerificationReport(activeProject.id, activeProject.title)
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-[8px] border border-[var(--bm-border-strong)] bg-[var(--bm-panel)] px-3 py-2 text-[12.5px] font-medium text-[var(--bm-text-bright)] hover:bg-[var(--bm-hover)]"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  Verification Report
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Requirement Change-Impact Approval Card */}
+        {pendingImpact && (
+          <div className="overflow-hidden rounded-[12px] border border-amber-500/35 bg-[var(--bm-elevated)] shadow-sm">
+            <div className="flex items-center justify-between border-b border-[var(--bm-border)] bg-amber-500/10 px-4 py-2.5">
+              <span className="text-[13px] font-semibold text-amber-300">
+                Change-Impact Analysis (Material Scope Change)
+              </span>
               <button
                 type="button"
-                onClick={() => wb.openPreview(wb.activeBuildId)}
-                className="inline-flex items-center gap-2 rounded-[8px] bg-[var(--bm-accent)] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[var(--bm-accent-hover)]"
+                onClick={() => setPendingImpact(null)}
+                className="rounded p-1 text-[var(--bm-text-muted)] hover:text-[var(--bm-text-bright)]"
               >
-                <Globe className="h-4 w-4" />
-                Open Live Preview
+                <X className="h-3.5 w-3.5" />
               </button>
-            )}
+            </div>
+            <div className="p-4 space-y-2.5 text-[13px]">
+              <p className="text-[var(--bm-text-bright)]">{pendingImpact.impact.explanation}</p>
+              {pendingImpact.impact.affected_requirements?.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11.5px] font-semibold uppercase text-[var(--bm-text-muted)]">
+                    Affected Requirements
+                  </div>
+                  {pendingImpact.impact.affected_requirements.map((r) => (
+                    <div key={r.requirement_id} className="text-[12.5px] text-[var(--bm-text)]">
+                      <span className="font-mono font-semibold text-[var(--bm-accent)]">{r.code}</span>
+                      {' · '}
+                      {r.statement} <span className="text-[var(--bm-text-muted)]">({r.reason})</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {pendingImpact.impact.affected_files?.length > 0 && (
+                <div className="text-[12px] text-[var(--bm-text-secondary)]">
+                  <span className="font-semibold text-[var(--bm-text-muted)]">Files: </span>
+                  {pendingImpact.impact.affected_files.map((f) => f.path).join(', ')}
+                </div>
+              )}
+              {pendingImpact.impact.affected_tests?.length > 0 && (
+                <div className="text-[12px] text-[var(--bm-text-secondary)]">
+                  <span className="font-semibold text-[var(--bm-text-muted)]">Tests to re-run: </span>
+                  {pendingImpact.impact.affected_tests.join(', ')}
+                </div>
+              )}
+              <div className="flex items-center justify-end gap-2 border-t border-[var(--bm-border)] pt-3">
+                <button
+                  type="button"
+                  onClick={() => setPendingImpact(null)}
+                  className="rounded-lg border border-[var(--bm-border)] px-3 py-1.5 text-[12.5px] text-[var(--bm-text-secondary)] hover:bg-[var(--bm-hover)]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    const { text: reqText, targetBuild } = pendingImpact;
+                    setPendingImpact(null);
+                    void executeTargetedCodeModification(reqText, targetBuild);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--bm-accent)] px-3.5 py-1.5 text-[12.5px] font-semibold text-white hover:bg-[var(--bm-accent-hover)] disabled:opacity-40"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Approve &amp; Apply Changes
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
