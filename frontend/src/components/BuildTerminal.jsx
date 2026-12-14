@@ -344,7 +344,7 @@ export default function BuildTerminal({
               writeStoredSessionId(buildId, tabId, sessionIdRef.current);
             }
             if (typeof msg.seq === 'number' && !msg.reattached) {
-              lastSeqRef.current = Math.max(lastSeqRef.current, msg.seq);
+              lastSeqRef.current = 0; // The initial replay includes the first shell prompt.
             }
             if (typeof msg.active_count === 'number' && typeof msg.max_sessions === 'number') {
               setSessionUsage({ active: msg.active_count, max: msg.max_sessions });
