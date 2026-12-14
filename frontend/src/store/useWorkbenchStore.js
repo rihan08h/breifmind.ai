@@ -24,7 +24,8 @@ export const useWorkbenchStore = create(
       activeSidebar: 'explorer', // 'explorer' | 'search' | 'changes' | 'requirements' | 'agents'
       explorerVisible: true,
       agentPanelVisible: true,
-      terminalVisible: true,
+      terminalVisible: false,
+      uiMode: 'developer', // 'developer' | 'product'
       sidebarWidth: 280,
       agentPanelWidth: 430,
       terminalHeight: 245,
@@ -40,6 +41,7 @@ export const useWorkbenchStore = create(
       authModalOpen: false,
       newProjectModalOpen: false,
       settingsModalOpen: false,
+      manageTerminalsOpen: false,
 
       // Multi-tab editor state
       openTabs: [WELCOME_TAB],
@@ -79,10 +81,14 @@ export const useWorkbenchStore = create(
       toggleTerminal: () => set((s) => ({ terminalVisible: !s.terminalVisible })),
       toggleSplitPreview: () => set((s) => ({ splitPreviewOpen: !s.splitPreviewOpen })),
       toggleDeveloperMode: () => set((s) => ({ developerMode: !s.developerMode })),
+      setUiMode: (uiMode) => set({ uiMode: uiMode === 'product' ? 'product' : 'developer' }),
+      toggleUiMode: () =>
+        set((s) => ({ uiMode: s.uiMode === 'product' ? 'developer' : 'product' })),
       setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
       setAuthModalOpen: (open) => set({ authModalOpen: open }),
       setNewProjectModalOpen: (open) => set({ newProjectModalOpen: open }),
       setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+      setManageTerminalsOpen: (open) => set({ manageTerminalsOpen: open }),
       resetUserWorkspace: () =>
         set({
           openTabs: [WELCOME_TAB],
@@ -149,13 +155,28 @@ export const useWorkbenchStore = create(
           projectId,
         }),
 
-      openPreview: (buildId) =>
-        get().openEditorTab({
-          id: `preview:${buildId || 'active'}`,
+      openPreview: (buildId, options = {}) => {
+        const targetBuild = buildId || get().activeBuildId || 'active';
+        if (options?.createNew) {
+          const existingPreviews = get().openTabs.filter((t) => t.type === 'preview');
+          const nextNum = existingPreviews.length + 1;
+          const uniqueId = `preview:${targetBuild}:${Date.now().toString(36)}-${nextNum}`;
+          return get().openEditorTab({
+            id: uniqueId,
+            type: 'preview',
+            title: options.title || `Browser Preview ${nextNum}`,
+            buildId: buildId || get().activeBuildId,
+            initialUrl: options.initialUrl || '',
+          });
+        }
+        return get().openEditorTab({
+          id: `preview:${targetBuild}`,
           type: 'preview',
-          title: 'Browser Preview',
-          buildId,
-        }),
+          title: options?.title || 'Browser Preview',
+          buildId: buildId || get().activeBuildId,
+          initialUrl: options?.initialUrl || '',
+        });
+      },
 
       openAgentManager: () =>
         get().openEditorTab({
@@ -169,6 +190,14 @@ export const useWorkbenchStore = create(
           id: 'evaluation',
           type: 'evaluation',
           title: 'Evaluation',
+        }),
+
+      openVerificationReport: (projectId, projectTitle = 'Project') =>
+        get().openEditorTab({
+          id: `verification:${projectId || 'active'}`,
+          type: 'verification',
+          title: `Verification · ${projectTitle}`,
+          projectId,
         }),
 
       openSettings: () => set({ settingsModalOpen: true }),
@@ -342,27 +371,31 @@ export const useWorkbenchStore = create(
     }),
     {
       name: 'briefmind-ide-layout-v1',
-      version: 2,
+      version: 3,
       storage: createJSONStorage(() => localStorage),
       migrate: (persistedState, version) => {
-        if (!persistedState || version < 2) {
-          return {
-            ...persistedState,
-            sidebarWidth: Math.max(280, persistedState?.sidebarWidth || 280),
-            agentPanelWidth: Math.max(430, persistedState?.agentPanelWidth || 430),
-            terminalHeight: Math.max(245, persistedState?.terminalHeight || 245),
-            editorFontSize: persistedState?.editorFontSize || 14,
-            agentMode: persistedState?.agentMode || 'planning',
-          };
+        if (!persistedState) return persistedState;
+        const base = {
+          ...persistedState,
+          sidebarWidth: Math.max(280, persistedState?.sidebarWidth || 280),
+          agentPanelWidth: Math.max(430, persistedState?.agentPanelWidth || 430),
+          terminalHeight: Math.max(245, persistedState?.terminalHeight || 245),
+          editorFontSize: persistedState?.editorFontSize || 14,
+          agentMode: persistedState?.agentMode || 'planning',
+          uiMode: persistedState?.uiMode || 'developer',
+        };
+        if (version < 3) {
+          // Enforce lazy terminal allocation on upgrade so opening welcome/empty projects never spawns E2B VMs.
+          base.terminalVisible = false;
         }
-        return persistedState;
+        return base;
       },
       partialize: (s) => ({
         theme: s.theme,
+        uiMode: s.uiMode,
         activeSidebar: s.activeSidebar,
         explorerVisible: s.explorerVisible,
         agentPanelVisible: s.agentPanelVisible,
-        terminalVisible: s.terminalVisible,
         sidebarWidth: s.sidebarWidth,
         agentPanelWidth: s.agentPanelWidth,
         terminalHeight: s.terminalHeight,
