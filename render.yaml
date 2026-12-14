@@ -19,8 +19,18 @@ services:
         sync: false
       - key: NVIDIA_API_KEY
         sync: false
+      - key: GROQ_API_KEY
+        sync: false
       - key: E2B_API_KEY
         sync: false
+      - key: E2B_PREVIEW_TEMPLATE_ID
+        sync: false
+      - key: BRIEFMIND_BROWSER_PREVIEW
+        value: "1"
+      - key: BRIEFMIND_PRIVATE_BROWSER
+        value: "1"
+      - key: BRIEFMIND_TERMINAL_DETACHED_TTL
+        value: "1800"
       - key: PREVIEW_BASE_DOMAIN
         sync: false
       - key: AUTH_REQUIRED
