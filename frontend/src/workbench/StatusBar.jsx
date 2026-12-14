@@ -2,6 +2,57 @@ import { Cpu, GitBranch, Radio } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 
+function formatRuntimeStatusLabel(runtimeStatus, runtimeIsolation) {
+  const providerFallback = (() => {
+    if (!runtimeIsolation) return 'Not initialized';
+    if (runtimeIsolation.provider_label) return runtimeIsolation.provider_label;
+    switch (runtimeIsolation.mode) {
+      case 'e2b_sandbox':
+        return 'E2B Sandbox';
+      case 'docker_sandbox':
+        return 'Docker Sandbox';
+      case 'local_dev_opt_in':
+        return 'Local Dev';
+      case 'disabled':
+        return 'Unavailable';
+      default:
+        return runtimeIsolation.terminal_available ? 'Sandbox' : 'Unavailable';
+    }
+  })();
+
+  if (!runtimeStatus) return providerFallback;
+
+  const activeProvider =
+    runtimeStatus.runtime_label ||
+    (runtimeStatus.mode === 'e2b_proxy' || runtimeStatus.mode === 'e2b_private_browser'
+      ? 'E2B'
+      : runtimeStatus.mode === 'local_fullstack' || runtimeStatus.mode === 'local_single'
+        ? 'Local'
+        : providerFallback);
+
+  if (runtimeStatus.running) {
+    const fePort = Number.isInteger(runtimeStatus.frontend_port)
+      ? runtimeStatus.frontend_port
+      : Number.isInteger(runtimeStatus.port)
+        ? runtimeStatus.port
+        : null;
+    const bePort = Number.isInteger(runtimeStatus.backend_port)
+      ? runtimeStatus.backend_port
+      : null;
+    if (fePort && bePort && fePort !== bePort) {
+      return `${activeProvider} · :${fePort} / :${bePort}`;
+    }
+    if (fePort) return `${activeProvider} · :${fePort}`;
+    if (bePort) return `${activeProvider} · :${bePort}`;
+    return `${activeProvider} · running`;
+  }
+
+  if (runtimeStatus.stage === 'failed') {
+    return `${activeProvider} · failed`;
+  }
+  return providerFallback;
+}
+
 export default function StatusBar() {
   const projects = useAppStore((s) => s.projects);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
@@ -14,7 +65,13 @@ export default function StatusBar() {
   const dirtyCount = Object.values(wb.unsavedBuffers).filter(
     (b) => b.draft !== b.original
   ).length;
-  const isoMode = capabilities?.runtime_isolation?.mode || 'sandbox';
+  const runtimeLabel = formatRuntimeStatusLabel(
+    wb.runtimeStatus,
+    capabilities?.runtime_isolation
+  );
+  const runtimeTooltip = wb.runtimeStatus?.running
+    ? `Active Preview Runtime: ${runtimeLabel}${wb.runtimeStatus.sandbox_id ? ` (sandbox ${wb.runtimeStatus.sandbox_id})` : ''}`
+    : `Configured Runtime Provider: ${runtimeLabel}`;
 
   return (
     <footer className="flex h-[26px] shrink-0 select-none items-center justify-between border-t border-[var(--bm-border)] bg-[var(--bm-titlebar)] text-[12px] text-[var(--bm-text-secondary)]">
@@ -72,16 +129,18 @@ export default function StatusBar() {
           type="button"
           onClick={() => wb.openPreview(wb.activeBuildId)}
           className="flex h-full items-center gap-1.5 px-3 hover:bg-[var(--bm-hover)] hover:text-[var(--bm-text-bright)]"
-          title="Preview Runtime"
+          title={runtimeTooltip}
         >
           <Radio
             className={`h-3.5 w-3.5 ${
-              wb.runtimeStatus?.running ? 'text-emerald-400' : 'text-[var(--bm-text-muted)]'
+              wb.runtimeStatus?.running
+                ? 'text-emerald-400'
+                : wb.runtimeStatus?.stage === 'failed'
+                  ? 'text-rose-400'
+                  : 'text-[var(--bm-text-muted)]'
             }`}
           />
-          <span className="font-mono text-[11.5px]">
-            {wb.runtimeStatus?.running ? `:${wb.runtimeStatus.port}` : isoMode}
-          </span>
+          <span className="font-mono text-[11.5px]">{runtimeLabel}</span>
         </button>
       </div>
     </footer>
