@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Loader2, X } from 'lucide-react';
+import { Eye, EyeOff, Loader2, UserRound, X } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import { fetchAuthConfigRemote, isTransientNetworkError } from '../services/api';
@@ -314,6 +314,7 @@ function PlannerCharacterIllustration() {
 export default function AuthScreen({ isModal = false, initialMode = 'login', onClose }) {
   const loginUser = useAppStore((s) => s.loginUser);
   const registerUser = useAppStore((s) => s.registerUser);
+  const continueAsGuest = useAppStore((s) => s.continueAsGuest);
   const syncProjectsFromBackend = useAppStore((s) => s.syncProjectsFromBackend);
 
   const [mode, setMode] = useState(initialMode); // 'login' | 'register'
@@ -386,6 +387,39 @@ export default function AuthScreen({ isModal = false, initialMode = 'login', onC
         );
       } else {
         setError(err.message || 'Authentication failed.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleContinueAsGuest = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    setStatusMessage('');
+    const onRetry = (attempt, total) => {
+      setStatusMessage(
+        `Backend server is waking up on Render… retrying (${attempt}/${total})`
+      );
+    };
+    try {
+      await continueAsGuest({ onRetry });
+      setStatusMessage('');
+      useWorkbenchStore.getState().setAuthModalOpen(false);
+      onClose?.();
+      syncProjectsFromBackend().catch(() => null);
+    } catch (err) {
+      setStatusMessage('');
+      const detail = err?.response?.data?.detail;
+      if (typeof detail === 'string') {
+        setError(detail);
+      } else if (isTransientNetworkError(err)) {
+        setError(
+          'Cannot reach the BriefMind backend right now (it may still be starting up on Render). Wait a few seconds and try again.'
+        );
+      } else {
+        setError(err.message || 'Could not start guest session.');
       }
     } finally {
       setBusy(false);
@@ -649,6 +683,22 @@ export default function AuthScreen({ isModal = false, initialMode = 'login', onC
               {mode === 'login' ? 'SIGN IN TO IDE' : 'CREATE YOUR FREE ACCOUNT'}
             </button>
           </form>
+
+          {/* Guest Access Divider + Button */}
+          <div className="my-4 flex items-center gap-3 text-[11.5px] font-semibold uppercase tracking-[0.14em] text-[#8B919C]">
+            <div className="h-px flex-1 bg-[#E7E5E0]" />
+            <span>or</span>
+            <div className="h-px flex-1 bg-[#E7E5E0]" />
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={handleContinueAsGuest}
+            className="flex h-[46px] w-full items-center justify-center gap-2 rounded-full border border-[#D8D5CD] bg-[#FAF9F7] px-6 text-[12.5px] font-bold uppercase tracking-[0.14em] text-[#111214] transition-all hover:border-[#111214] hover:bg-white active:scale-[0.99] disabled:opacity-50"
+          >
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <UserRound className="h-4 w-4" />}
+            Continue as Guest
+          </button>
 
           {/* Bottom Switch Link */}
           <div className="mt-6 border-t border-[#EFECE6] pt-5 text-center text-[14px] text-[#555B65]">
