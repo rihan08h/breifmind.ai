@@ -184,6 +184,8 @@ def auth_configuration():
     return {
         'auth_required': os.getenv('AUTH_REQUIRED', 'false').strip().lower()
         in ('1', 'true', 'yes'),
+        'guest_enabled': os.getenv('BRIEFMIND_ALLOW_GUEST_ACCESS', 'true').strip().lower()
+        not in ('0', 'false', 'no'),
     }
 
 
@@ -268,6 +270,45 @@ def login_user(
         name=row['name'],
         role=row['role'],
         created_at=row['created_at'],
+    )
+    access_token, refresh_token = _issue_session(db, profile)
+    _set_refresh_cookie(response, refresh_token)
+    return AuthTokenResponse(
+        access_token=access_token,
+        user=profile,
+    )
+
+
+@router.post('/guest', response_model=AuthTokenResponse)
+def login_as_guest(
+    request: Request,
+    response: Response,
+    db: sqlite3.Connection = Depends(_get_db),
+):
+    """Issue a unique, isolated guest account and JWT session so visitors can use the IDE without registering.
+
+    Each guest gets a distinct owner ID, isolated projects, and isolated E2B/terminal quotas,
+    while AUTH_REQUIRED=true and all ownership checks remain fully enforced.
+    """
+    if os.getenv('BRIEFMIND_ALLOW_GUEST_ACCESS', 'true').strip().lower() in ('0', 'false', 'no'):
+        raise HTTPException(status_code=403, detail='Guest access is disabled on this server.')
+    _rate_check(request)
+    suffix = uuid.uuid4().hex[:10]
+    user_id = f'usr-guest-{suffix}'
+    email = f'guest-{suffix}@guest.briefmind.local'
+    created_at = now_iso()
+    role: UserRole = 'pm'
+    # Non-bcrypt sentinel guarantees password login is rejected immediately without burning CPU.
+    db.execute(
+        'INSERT INTO users (id, email, name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        (user_id, email, 'Guest', role, '!guest-session-no-password', created_at),
+    )
+    profile = UserProfile(
+        id=user_id,
+        email=email,
+        name='Guest',
+        role=role,
+        created_at=created_at,
     )
     access_token, refresh_token = _issue_session(db, profile)
     _set_refresh_cookie(response, refresh_token)
