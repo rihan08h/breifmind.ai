@@ -353,7 +353,10 @@ class TerminalAndLivePreviewTests(unittest.TestCase):
                 self.assertEqual(ready['type'], 'ready')
                 self.assertFalse(ready['reattached'])
                 sid = ready['session_id']
-                last_seq = ready['seq']
+                initial = ws1.receive_json()
+                self.assertEqual(initial['type'], 'replay')
+                self.assertEqual([c['data'] for c in initial['chunks']], ['fake-shell$ '])
+                last_seq = initial['chunks'][-1]['seq']
 
                 # Heartbeat ping -> pong
                 ws1.send_json({'type': 'ping', 'ts': 12345})
@@ -591,6 +594,43 @@ class TerminalAndLivePreviewTests(unittest.TestCase):
         self.assertTrue(jok1)
         jok2, _ = _is_valid_json_api_response(200, '<html>not json</html>')
         self.assertFalse(jok2)
+
+    def test_html_with_serve_script_has_one_autonomous_target(self):
+        root = self._ws_root / 'build-calc'
+        root.mkdir()
+        (root / 'index.html').write_text('<html><body><script src="app.js"></script></body></html>')
+        (root / 'app.js').write_text('document.title="Calculator"')
+        for cmd in ('npx serve .', 'live-server', 'serve -s .'):
+            (root / 'package.json').write_text(json.dumps({
+                'scripts': {'start': cmd}, 'dependencies': {'serve': '^14.0.0'},
+            }))
+            plan = detect_workspace_launch_plan(root, use_cache=False)
+            self.assertEqual([c.id for c in plan.candidates], ['root-static'])
+        (root / 'server.js').write_text('require("express")().listen(3000)')
+        (root / 'package.json').write_text(json.dumps({'scripts': {'start': 'node server.js'}}))
+        plan = detect_workspace_launch_plan(root, use_cache=False)
+        self.assertEqual(plan.selected_id, 'root-node')
+
+    def test_browser_script_started_with_node_is_static_site(self):
+        root = self._ws_root / 'build-5star'
+        root.mkdir()
+        (root / 'index.html').write_text('<html><body><div id="app"></div><script src="app.js"></script></body></html>')
+        (root / 'app.js').write_text('document.getElementById("app").textContent = "Store";')
+        (root / 'package.json').write_text(json.dumps({'scripts': {'start': 'node app.js'}}))
+        plan = detect_workspace_launch_plan(root, use_cache=False)
+        self.assertEqual([c.id for c in plan.candidates], ['root-static'])
+
+    def test_browser_not_available_during_page_verification(self):
+        from app.live_preview import ManagedPreviewSession
+        rt = SharedBuildRuntime(build_id='build-test', owner_id='owner', runtime_kind='e2b',
+                                sandbox=Mock(), preview_active=True)
+        sess = ManagedPreviewSession(build_id=rt.build_id, owner_id=rt.owner_id, mode='e2b_private_browser',
+                                     candidate_id='root-static', revision_hash='a1', shared_runtime=rt,
+                                     viewer_host='viewer.example.test', stage='rendering_application')
+        self.assertFalse(sess.to_status_dict()['viewer_available'])
+        sess.verified = True
+        sess.stage = 'preview_ready'
+        self.assertTrue(sess.to_status_dict()['viewer_available'])
 
     def test_preview_security_isolation_and_strict_readiness_states(self):
         client = TestClient(main.app)

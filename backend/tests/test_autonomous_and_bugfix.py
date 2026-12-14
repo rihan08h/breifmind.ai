@@ -396,7 +396,7 @@ class TestAutonomousAndBugfix(unittest.TestCase):
             ),
             patch('app.main.capture_workspace_snapshot'),
             patch(
-                'app.main.supervisor.restart',
+                'app.main.live_preview_manager.start',
                 return_value={
                     'running': True,
                     'workspace_synced': True,
@@ -465,15 +465,17 @@ class TestAutonomousAndBugfix(unittest.TestCase):
             ),
             patch('app.main.capture_workspace_snapshot'),
             patch(
-                'app.main.supervisor.restart',
+                'app.main.live_preview_manager.start',
                 return_value={
                     'running': True,
                     'workspace_synced': True,
+                    'mode': 'e2b_private_browser', 'stage': 'preview_ready',
+                    'ready': True, 'verified': True, 'viewer_available': True,
                     'preview_healthy': True,
                     'preview_health_status': 200,
                     'port': 5173,
                 },
-            ),
+            ) as launch,
         ):
             asyncio.run(
                 main._run_autonomous_build_task(
@@ -484,9 +486,11 @@ class TestAutonomousAndBugfix(unittest.TestCase):
                     True,
                     {'id': artifact['id']},
                     '# Plan',
+                    preview_owner='owner-123',
                 )
             )
 
+        launch.assert_called_once_with('build-autonomous-ready-test', owner_id='owner-123', force_restart=False)
         completed = get_agent_task(self.db, task['id'])
         self.assertIsNotNone(completed)
         self.assertEqual(completed['status'], 'COMPLETED')

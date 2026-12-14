@@ -211,13 +211,14 @@ app.listen(process.env.PORT || 3000);
 
         restart_calls = {'count': 0}
 
-        def _flaky_restart(_bid: str):
+        def _flaky_restart(_bid: str, **kwargs):
             restart_calls['count'] += 1
             if restart_calls['count'] == 1:
                 raise RuntimeError('Preview health verification failed: preview returned HTTP 502')
             return {
                 'running': True,
                 'workspace_synced': True,
+                'ready': True, 'stage': 'preview_ready', 'verified': True,
                 'preview_healthy': True,
                 'preview_health_status': 200,
                 'port': 8000,
@@ -238,7 +239,7 @@ app.listen(process.env.PORT || 3000);
 
         with (
             patch('app.main.answer_with_agent_async', new=AsyncMock(side_effect=_fake_agent)) as mock_agent,
-            patch('app.main.supervisor.restart', side_effect=_flaky_restart),
+            patch('app.main.live_preview_manager.start', side_effect=_flaky_restart),
             patch('app.main.capture_workspace_snapshot'),
         ):
             asyncio.run(
