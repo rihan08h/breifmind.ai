@@ -1040,6 +1040,7 @@ class LivePreviewStartRequest(BaseModel):
     candidate_id: Optional[str] = None
     prefer_private_browser: Optional[bool] = None
     force_restart: bool = False
+    auto_repair: bool = True
 
 
 @app.get(
@@ -1135,6 +1136,7 @@ def api_build_process_start(
             candidate_id=payload.candidate_id if payload else None,
             prefer_private_browser=payload.prefer_private_browser if payload else None,
             force_restart=bool(payload.force_restart) if payload else False,
+            auto_repair=bool(payload.auto_repair) if payload else True,
         )
     except CodeAgentError as exc:
         _raise_code_agent_http_error(exc)
@@ -1174,6 +1176,7 @@ def api_build_process_restart(
             candidate_id=payload.candidate_id if payload else None,
             prefer_private_browser=payload.prefer_private_browser if payload else None,
             force_restart=True,
+            auto_repair=bool(payload.auto_repair) if payload else True,
         )
     except CodeAgentError as exc:
         _raise_code_agent_http_error(exc)
@@ -1214,6 +1217,7 @@ def api_live_preview_start(
             candidate_id=payload.candidate_id if payload else None,
             prefer_private_browser=payload.prefer_private_browser if payload else None,
             force_restart=bool(payload.force_restart) if payload else False,
+            auto_repair=bool(payload.auto_repair) if payload else True,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -2364,6 +2368,9 @@ def _validate_generated_workspace(workspace: AgentWorkspace) -> list[str]:
                     f'{html_path} references missing local asset {reference}.'
                 )
 
+    from .source_integrity import module_errors
+    errors.extend(module_errors(workspace.root, files))
+
     package_path = workspace.root / 'package.json'
     if not package_path.is_file():
         return errors
@@ -2826,6 +2833,8 @@ async def _run_autonomous_build_task(
             target_build_id,
             persist=True,
         )
+        from .source_integrity import restore_storefront
+        restored = restore_storefront(pre_workspace) if not (user_message or '').strip() else []
         existing_pre_files = pre_workspace.list_files()
         pre_validation_errors = (
             _validate_generated_workspace(pre_workspace) if existing_pre_files else ['empty']
@@ -2834,7 +2843,7 @@ async def _run_autonomous_build_task(
         # Check if the previous execution task for this project failed during preview startup;
         # if so, never blindly reuse the broken workspace without repairing it first.
         prior_preview_error: Optional[str] = None
-        if existing_pre_files and not pre_validation_errors and not (user_message or '').strip():
+        if not restored and existing_pre_files and not pre_validation_errors and not (user_message or '').strip():
             for prior in list_agent_tasks(db, project_id=project_id):
                 if prior.get('id') == task_id or prior.get('mode') != 'execution':
                     continue
@@ -2867,7 +2876,10 @@ async def _run_autonomous_build_task(
                 'build_id': target_build_id,
                 'project_id': target_build_id,
                 'linked_project_id': project.id,
-                'answer': f'Continued from {len(existing_pre_files)} preserved workspace files.',
+                'answer': (
+                    'Repaired the storefront modules and cart. This preview uses sample products and a demo checkout.'
+                    if restored else f'Continued from {len(existing_pre_files)} preserved workspace files.'
+                ),
                 'files': existing_pre_files,
                 'tool_trace': [],
                 'model_used': 'preserved-workspace',
