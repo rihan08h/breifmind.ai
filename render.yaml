@@ -29,8 +29,14 @@ services:
         value: "1"
       - key: BRIEFMIND_PRIVATE_BROWSER
         value: "1"
+      - key: BRIEFMIND_DB_POOL_MIN
+        value: "1"
+      - key: BRIEFMIND_DB_POOL_MAX
+        value: "5"
       - key: BRIEFMIND_TERMINAL_DETACHED_TTL
-        value: "1800"
+        value: "600"
+      - key: BRIEFMIND_TERMINAL_IDLE_TTL
+        value: "900"
       - key: PREVIEW_BASE_DOMAIN
         sync: false
       - key: AUTH_REQUIRED
