@@ -10,12 +10,50 @@ export const TIMEOUT_CODE_CHAT_MS = 300000;
 let accessToken = null;
 let refreshRequest = null;
 
+const LOCAL_CLIENT_STORAGE_KEY = 'briefmind_local_client_id';
+
+export function getLocalClientId() {
+  if (typeof window === 'undefined') return '';
+  try {
+    let existing = sessionStorage.getItem(LOCAL_CLIENT_STORAGE_KEY);
+    if (!existing || !/^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+      const rand =
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
+          : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+      existing = `cli_${rand}`;
+      sessionStorage.setItem(LOCAL_CLIENT_STORAGE_KEY, existing);
+    }
+    return existing;
+  } catch {
+    return '';
+  }
+}
+
 export function getBackendBaseUrl() {
-  return (
+  const configured = (
     import.meta.env.VITE_API_BASE_URL ||
     localStorage.getItem('lumiq_api_base_url') ||
-    DEFAULT_BACKEND_URL
-  ).replace(/\/$/, '');
+    ''
+  ).trim();
+  if (configured) {
+    return configured.replace(/\/$/, '');
+  }
+  // In local Vite dev, use the same-origin `/api` proxy (supports HTTP + WebSocket upgrades).
+  if (import.meta.env.DEV && typeof window !== 'undefined') {
+    return '';
+  }
+  return DEFAULT_BACKEND_URL;
+}
+
+export function buildWebSocketUrl(pathWithQuery) {
+  const base = getBackendBaseUrl();
+  const origin =
+    base ||
+    (typeof window !== 'undefined' ? window.location.origin : DEFAULT_BACKEND_URL);
+  const url = new URL(pathWithQuery, origin.endsWith('/') ? origin : `${origin}/`);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  return url.toString();
 }
 
 export const apiClient = axios.create({
@@ -28,9 +66,14 @@ export const apiClient = axios.create({
 
 apiClient.interceptors.request.use((config) => {
   config.baseURL = getBackendBaseUrl();
+  config.headers = config.headers || {};
   if (accessToken) {
-    config.headers = config.headers || {};
     config.headers.Authorization = `Bearer ${accessToken}`;
+  } else {
+    const clientId = getLocalClientId();
+    if (clientId) {
+      config.headers['X-BriefMind-Client-Id'] = clientId;
+    }
   }
   return config;
 });
@@ -638,6 +681,11 @@ export function getBuildPreviewUrl(buildId) {
   return `${getBackendBaseUrl()}/api/agent/builds/${encodeURIComponent(buildId)}/preview/`;
 }
 
+export function getBuildPreviewPortUrl(buildId, port, subpath = '') {
+  const cleanSub = String(subpath || '').replace(/^\/+/, '');
+  return `${getBackendBaseUrl()}/api/agent/builds/${encodeURIComponent(buildId)}/preview-port/${encodeURIComponent(port)}/${cleanSub}`;
+}
+
 export async function issueBuildPreviewAccessRemote(buildId) {
   const res = await apiClient.post(
     `/api/agent/builds/${encodeURIComponent(buildId)}/preview/access`,
@@ -655,11 +703,150 @@ export async function createBuildTerminalAccessRemote(buildId) {
   return res.data;
 }
 
-export function getBuildTerminalWsUrl(buildId, ticket) {
-  const httpBase = getBackendBaseUrl();
-  const wsBase = httpBase.replace(/^http/, 'ws');
-  const qs = ticket ? `?ticket=${encodeURIComponent(ticket)}` : '';
-  return `${wsBase}/api/agent/builds/${encodeURIComponent(buildId)}/terminal${qs}`;
+export function getBuildTerminalWsUrl(buildId, ticket = null, options = {}) {
+  const protocol = options.protocol || 'v2';
+  const params = new URLSearchParams();
+  if (protocol) {
+    params.set('protocol', protocol);
+  }
+  // In v2 mode tickets are sent as the first authenticated WS message, never in URLs.
+  if (protocol !== 'v2' && ticket) {
+    params.set('ticket', ticket);
+  }
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return buildWebSocketUrl(`/api/agent/builds/${encodeURIComponent(buildId)}/terminal${qs}`);
+}
+
+export async function listTerminalSessionsRemote(buildId) {
+  const res = await apiClient.get(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/terminal/sessions`
+  );
+  return res.data;
+}
+
+export async function createTerminalSessionRemote(buildId, payload = {}) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/terminal/sessions`,
+    payload
+  );
+  return res.data;
+}
+
+export async function syncTerminalWorkspaceRemote(buildId) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/terminal/sync`,
+    {}
+  );
+  return res.data;
+}
+
+export async function deleteTerminalSessionRemote(buildId, sessionId) {
+  const res = await apiClient.delete(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/terminal/sessions/${encodeURIComponent(sessionId)}`
+  );
+  return res.data;
+}
+
+export async function listAllUserTerminalSessionsRemote(buildId = null) {
+  const res = await apiClient.get('/api/terminal/sessions', {
+    params: buildId ? { build_id: buildId } : {},
+  });
+  return res.data;
+}
+
+export async function cleanupUserTerminalSessionsRemote(closeDetached = false) {
+  const res = await apiClient.post('/api/terminal/sessions/cleanup', {
+    close_detached: Boolean(closeDetached),
+  });
+  return res.data;
+}
+
+export async function deleteUserTerminalSessionRemote(sessionId) {
+  const res = await apiClient.delete(
+    `/api/terminal/sessions/${encodeURIComponent(sessionId)}`
+  );
+  return res.data;
+}
+
+export async function fetchVerificationReportRemote(projectId, buildId = null) {
+  const res = await apiClient.get(
+    `/api/projects/${encodeURIComponent(projectId)}/verification-report`,
+    { params: buildId ? { build_id: buildId } : {} }
+  );
+  return res.data;
+}
+
+export async function runProjectVerificationRemote(
+  projectId,
+  { buildId = null, ensureRunning = false } = {}
+) {
+  const res = await apiClient.post(
+    `/api/projects/${encodeURIComponent(projectId)}/verify`,
+    { build_id: buildId || null, ensure_running: Boolean(ensureRunning) },
+    { timeout: 240000 }
+  );
+  return res.data;
+}
+
+export function getVerificationReportExportUrl(projectId, format = 'markdown', buildId = null) {
+  const params = new URLSearchParams({ format });
+  if (buildId) params.set('build_id', buildId);
+  return `${getBackendBaseUrl()}/api/projects/${encodeURIComponent(projectId)}/verification-report/export?${params.toString()}`;
+}
+
+export async function analyzeChangeImpactRemote(projectId, changeRequest, buildId = null) {
+  const res = await apiClient.post(
+    `/api/projects/${encodeURIComponent(projectId)}/impact-analysis`,
+    { change_request: changeRequest, build_id: buildId || null }
+  );
+  return res.data;
+}
+
+export async function fetchWorkspacePlanRemote(buildId) {
+  const res = await apiClient.get(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/workspace/plan`
+  );
+  return res.data;
+}
+
+export async function selectWorkspacePlanRemote(buildId, candidateId, revisionHash = null) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/workspace/plan`,
+    { candidate_id: candidateId, revision_hash: revisionHash }
+  );
+  return res.data;
+}
+
+export async function fetchLivePreviewStatusRemote(buildId) {
+  const res = await apiClient.get(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/preview/live/status`
+  );
+  return res.data;
+}
+
+export async function startLivePreviewRemote(buildId, options = {}) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/preview/live/start`,
+    {
+      candidate_id: options.candidateId || null,
+      prefer_private_browser: options.preferPrivateBrowser ?? null,
+      force_restart: Boolean(options.forceRestart),
+    },
+    { timeout: 240000 }
+  );
+  return res.data;
+}
+
+export async function stopLivePreviewRemote(buildId) {
+  const res = await apiClient.post(
+    `/api/agent/builds/${encodeURIComponent(buildId)}/preview/live/stop`,
+    {}
+  );
+  return res.data;
+}
+
+export function getPreviewViewerWsUrl(buildId) {
+  return buildWebSocketUrl(`/api/agent/builds/${encodeURIComponent(buildId)}/preview/viewer`);
 }
 
 export async function fetchBuildChangesRemote(buildId) {
