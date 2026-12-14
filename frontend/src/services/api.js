@@ -39,11 +39,8 @@ export function getBackendBaseUrl() {
   if (configured) {
     return configured.replace(/\/$/, '');
   }
-  // In local Vite dev, use the same-origin `/api` proxy (supports HTTP + WebSocket upgrades).
-  if (import.meta.env.DEV && typeof window !== 'undefined') {
-    return '';
-  }
-  return DEFAULT_BACKEND_URL;
+  // A browser without a separate API origin must use its own HTTP and WS origin.
+  return typeof window !== 'undefined' ? '' : DEFAULT_BACKEND_URL;
 }
 
 export function buildWebSocketUrl(pathWithQuery) {
@@ -447,8 +444,13 @@ export async function fetchProjectById(projectId) {
 }
 
 export async function createEmptyProjectRemote(name) {
+  const idempotencyKey = `empty-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   return withColdStartRetry(async () => {
-    const res = await apiClient.post('/api/projects/empty', { name });
+    const res = await apiClient.post(
+      '/api/projects/empty',
+      { name },
+      { headers: { 'Idempotency-Key': idempotencyKey } }
+    );
     return res.data;
   });
 }

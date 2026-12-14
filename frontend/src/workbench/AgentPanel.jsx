@@ -440,6 +440,7 @@ export default function AgentPanel({ onSwitchProject }) {
     let backoffMs = 1500;
     let consecutivePollErrors = 0;
     let lastKnownFileCount = 0;
+    let previewOpenedFor = null;
 
     try {
       let completedTask = { id: taskId, status: 'QUEUED', events: [] };
@@ -463,6 +464,14 @@ export default function AgentPanel({ onSwitchProject }) {
             );
           }
 
+          // Let the developer use the verified runtime while the report finishes.
+          if (taskBuildId && completedTask.status === 'TESTING' &&
+              completedTask.stage_code === 'preview_ready' && previewOpenedFor !== taskBuildId) {
+            // Refresh a preview tab that may already be mounted for this same build.
+            wb.loadBuild(taskBuildId, projectId).catch(() => null);
+            wb.openPreview(taskBuildId);
+            previewOpenedFor = taskBuildId;
+          }
           const latestEvent = completedTask.events?.at(-1);
           const nextState =
             completedTask.status === 'QUEUED'
@@ -550,7 +559,7 @@ export default function AgentPanel({ onSwitchProject }) {
         steps.push({
           stage: 'timing',
           status: 'done',
-          detail: `${firstFilePart}Build worker ${timing.worker_total} ms · Generation & validation ${timing.generation_and_validation} ms · Brief wait ${timing.brief_wait ?? "—"} ms · Preview & repair ${timing.preview_and_repair ?? "—"} ms`,
+          detail: `${firstFilePart}${Number.isFinite(timing.worker_to_preview_ms) ? `Worker to preview ${timing.worker_to_preview_ms} ms · ` : ''}Build worker ${timing.worker_total} ms · Generation & validation ${timing.generation_and_validation} ms · Brief wait ${timing.brief_wait ?? "—"} ms · Preview & repair ${timing.preview_and_repair ?? "—"} ms`,
         });
       }
       setLastSteps(steps);
@@ -571,7 +580,9 @@ export default function AgentPanel({ onSwitchProject }) {
         if (res.runtime) {
           wb.setRuntimeStatus(res.runtime);
         }
-        if (res.browser_preview || res.runtime?.running) wb.openPreview(resolvedBuildId);
+        if (previewOpenedFor !== resolvedBuildId && (res.browser_preview || res.runtime?.ready)) {
+          wb.openPreview(resolvedBuildId);
+        }
         if (!res.browser_preview && !res.runtime?.running && res.build?.files?.length > 0) {
           const entry =
             res.build.files.find((f) => f.endsWith('index.html')) ||
@@ -786,9 +797,12 @@ export default function AgentPanel({ onSwitchProject }) {
         const rt = await restartBuildProcessRemote(resolvedBuildId);
         if (useAppStore.getState().activeProjectId === activeProject.id) {
           wb.setRuntimeStatus(rt);
+          if (rt?.ready && rt?.verified) wb.openPreview(resolvedBuildId);
         }
-      } catch {
-        // optional if preview was stopped
+      } catch (err) {
+        if (useAppStore.getState().activeProjectId === activeProject.id) {
+          setError(`Files updated. Preview restart failed. ${getRequestError(err)}`);
+        }
       }
       // Retest affected requirements after targeted modification
       void runProjectVerificationRemote(activeProject.id, {

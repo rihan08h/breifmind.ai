@@ -185,7 +185,7 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
   const [busy, setBusy] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState('');
-  const [doc, setDoc] = useState(null);
+  const [starterDoc, setDoc] = useState(null);
   const [grantKey, setGrantKey] = useState(0);
   const [workspacePlan, setWorkspacePlan] = useState(null);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -200,19 +200,27 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
   const [privateNavCmd, setPrivateNavCmd] = useState(null);
 
   const startInFlightRef = useRef(false);
+  const autoStartedBuildRef = useRef('');
+  const userStoppedBuildRef = useRef('');
 
-  const status = wb.runtimeStatus;
+  const status = wb.runtimeStatus?.build_id && wb.runtimeStatus.build_id !== targetBuildId ? null : wb.runtimeStatus;
   const stage = status?.stage || 'awaiting_execution';
   const stageLabel = status?.stage_label || STAGE_LABELS[stage] || stage;
   const isFailed = stage === 'failed' || Boolean(error);
   const isRunning = Boolean(status?.running) && !isFailed;
   const isReady = Boolean(status?.ready || (isRunning && status?.verified && stage === 'preview_ready'));
-  const isPrivateBrowser = Boolean(
-    isRunning && (status?.viewer_available || status?.mode === 'e2b_private_browser')
-  );
+  const privateMode = status?.mode === 'e2b_private_browser';
+  const doc = privateMode ? null : starterDoc;
+  const isPrivateBrowser = privateMode && isReady && isRunning && status?.viewer_available;
+  const pendingPrivate = privateMode && !isFailed && !isReady && stage !== 'cancelled';
   const basePreviewUrl = targetBuildId ? getBuildPreviewUrl(targetBuildId) : '';
   const checks = status?.checks || null;
   const repairsApplied = Array.isArray(status?.repairs_applied) ? status.repairs_applied : [];
+
+  // Drop a previous launch error when the agent successfully repairs and restarts this build.
+  useEffect(() => {
+    if (privateMode && status?.ready && status?.verified) setError('');
+  }, [targetBuildId, privateMode, status?.ready, status?.verified, status?.started_at]);
 
   // Whether an explicit pasted sandbox-port or external URL is active even if Start Preview wasn't clicked
   const hasDirectPastedFrame = Boolean(
@@ -230,24 +238,77 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
     setError('');
     setShowDiagnostics(false);
     if (!targetBuildId) return;
-    fetchBuildProcessStatusRemote(targetBuildId)
-      .then((res) => {
+    let active = true;
+    const IN_PROGRESS_STAGES = new Set([
+      'validating_workspace',
+      'synchronizing_workspace',
+      'installing_dependencies',
+      'starting_backend',
+      'verifying_backend',
+      'starting_frontend',
+      'verifying_frontend',
+      'initializing_browser',
+      'rendering_application',
+      'running_functional_checks',
+      'repairing_application',
+    ]);
+
+    Promise.allSettled([
+      fetchBuildProcessStatusRemote(targetBuildId),
+      fetchWorkspacePlanRemote(targetBuildId),
+      issueBuildPreviewAccessRemote(targetBuildId),
+    ]).then(([statusRes, planRes, accessRes]) => {
+      if (!active || startInFlightRef.current) return;
+      const res = statusRes.status === 'fulfilled' ? statusRes.value : null;
+      const plan = planRes.status === 'fulfilled' ? planRes.value : null;
+      const access = accessRes.status === 'fulfilled' ? accessRes.value : null;
+      if (plan) setWorkspacePlan(plan);
+      if (res) {
         wb.setRuntimeStatus(res);
         if (res?.stage === 'failed' && res?.error) {
           setError(res.error);
           setShowDiagnostics(true);
         }
-      })
-      .catch((err) => setError(err?.response?.data?.detail || err.message));
-    fetchWorkspacePlanRemote(targetBuildId)
-      .then((plan) => setWorkspacePlan(plan))
-      .catch(() => null);
+      } else if (statusRes.status === 'rejected') {
+        const err = statusRes.reason;
+        setError(err?.response?.data?.detail || err?.message || 'Could not load preview status.');
+        return;
+      }
+
+      if (res?.mode !== 'e2b_private_browser' && access?.browser_document) {
+        setDoc(access.browser_document);
+        setGrantKey((k) => k + 1);
+        autoStartedBuildRef.current = targetBuildId;
+        return;
+      }
+
+      // Opening Browser Preview on a build with runnable files automatically starts it
+      // (sync -> install -> start -> interactive browser) unless already running, failed,
+      // cancelled, manually stopped, or served instantly by a verified starter document.
+      const currentStage = res?.stage || 'awaiting_execution';
+      const canAutoStart =
+        Boolean(plan?.selected_id) &&
+        !res?.running &&
+        !res?.ready &&
+        !IN_PROGRESS_STAGES.has(currentStage) &&
+        currentStage !== 'failed' &&
+        currentStage !== 'cancelled' &&
+        userStoppedBuildRef.current !== targetBuildId &&
+        autoStartedBuildRef.current !== targetBuildId;
+
+      if (!canAutoStart || !active || startInFlightRef.current) return;
+      autoStartedBuildRef.current = targetBuildId;
+      void handleStart({ candidateId: plan.selected_id });
+    });
+
+    return () => { active = false; };
   }, [targetBuildId]);
 
   useEffect(() => {
-    if (!targetBuildId) return undefined;
+    if (!targetBuildId || privateMode) return undefined;
     let active = true;
     const refreshPreviewAccess = () => {
+      if (startInFlightRef.current) return;
       issueBuildPreviewAccessRemote(targetBuildId)
         .then((res) => {
           if (!active) return;
@@ -255,25 +316,24 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
           setGrantKey((k) => k + 1);
         })
         .catch((err) => {
-          if (!active) return;
+          if (!active || startInFlightRef.current) return;
           setDoc(null);
           const msg = err?.response?.data?.detail || err.message;
-          if (!String(msg).includes('Public previews are disabled')) {
+          if (err?.response?.status !== 409 && err?.response?.status !== 503 && !String(msg).includes('Public previews are disabled')) {
             setError(msg);
           }
         });
     };
-    refreshPreviewAccess();
     const interval = window.setInterval(refreshPreviewAccess, 240000);
     return () => {
       active = false;
       window.clearInterval(interval);
     };
-  }, [targetBuildId]);
+  }, [targetBuildId, privateMode]);
 
   // Live elapsed timer + real execution-stage polling while Start/Restart Preview is running
   useEffect(() => {
-    if (!busy || !targetBuildId) {
+    if ((!busy && !pendingPrivate) || !targetBuildId) {
       setElapsedSec(0);
       return undefined;
     }
@@ -281,20 +341,27 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
     const timer = window.setInterval(() => {
       setElapsedSec(Math.round((Date.now() - startedMs) / 100) / 10);
     }, 200);
+    let active = true;
+    let fetching = false;
     const poll = window.setInterval(() => {
+      if (fetching) return;
+      fetching = true;
       fetchLivePreviewStatusRemote(targetBuildId)
         .then((liveSt) => {
-          if (liveSt && liveSt.stage && liveSt.stage !== 'awaiting_execution') {
+          if (active && liveSt?.stage && (!busy || liveSt.stage !== 'awaiting_execution')) {
             wb.setRuntimeStatus(liveSt);
+            if (liveSt.stage === 'failed' && liveSt.error) setError(liveSt.error);
           }
         })
-        .catch(() => null);
+        .catch(() => null)
+        .finally(() => { fetching = false; });
     }, 650);
     return () => {
+      active = false;
       window.clearInterval(timer);
       window.clearInterval(poll);
     };
-  }, [busy, targetBuildId]);
+  }, [busy, pendingPrivate, targetBuildId]);
 
   const handleSelectCandidate = async (candidateId) => {
     if (!targetBuildId || !candidateId) return;
@@ -313,6 +380,7 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
 
   const handleStart = async (opts = {}) => {
     if (!targetBuildId || busy || startInFlightRef.current) return null;
+    userStoppedBuildRef.current = '';
     startInFlightRef.current = true;
     setBusy(true);
     setError('');
@@ -326,7 +394,7 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
     });
     try {
       const res = await startLivePreviewRemote(targetBuildId, {
-        candidateId: workspacePlan?.selected_id || null,
+        candidateId: opts.candidateId || workspacePlan?.selected_id || null,
         preferPrivateBrowser: opts.preferPrivateBrowser ?? null,
         forceRestart: Boolean(opts.forceRestart),
       });
@@ -369,6 +437,7 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
 
   const handleStop = async () => {
     if (!targetBuildId || busy) return;
+    userStoppedBuildRef.current = targetBuildId;
     setBusy(true);
     setError('');
     try {
@@ -437,7 +506,7 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
 
   const statusBadge = (() => {
     if (doc) return { tone: 'emerald', text: 'Starter Verified' };
-    if (busy) return { tone: 'sky', text: `${stageLabel} · ${elapsedSec.toFixed(1)}s` };
+    if (busy || pendingPrivate) return { tone: 'sky', text: `${stageLabel} · ${elapsedSec.toFixed(1)}s` };
     if (isFailed) return { tone: 'rose', text: 'Failed' };
     if (isReady) return { tone: 'emerald', text: 'Preview ready' };
     if (hasDirectPastedFrame) return { tone: 'sky', text: 'Custom URL' };
@@ -661,7 +730,7 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--bm-border)] bg-[var(--bm-sidebar)] px-3.5 py-2 text-[12px]">
           <div className="flex items-center gap-2 text-amber-300">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>Multiple app roots detected — select target (older files are preserved):</span>
+            <span>Preview target (automatically selected, change if needed)</span>
           </div>
           <select
             value={workspacePlan.selected_id || ''}
@@ -670,7 +739,7 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
           >
             {workspacePlan.candidates.map((c) => (
               <option key={c.id} value={c.id}>
-                {c.label} ({c.root_rel})
+                {c.label}
               </option>
             ))}
           </select>
@@ -764,7 +833,7 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
             style={{ width: vpWidth }}
             className="h-full rounded-lg border border-[var(--bm-border)] bg-white"
           />
-        ) : busy ? (
+        ) : busy || pendingPrivate ? (
           <div className="max-w-md rounded-xl border border-[var(--bm-border)] bg-[var(--bm-panel)] p-6 text-center space-y-3">
             <Loader2 className="mx-auto h-7 w-7 animate-spin text-[var(--bm-accent)]" />
             <div className="text-[15px] font-semibold text-[var(--bm-text-bright)]">
@@ -782,13 +851,14 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
         ) : isPrivateBrowser ? (
           <div style={{ width: vpWidth }} className="h-full">
             <PrivateBrowser
+              key={`${targetBuildId}-${status.started_at}`}
               buildId={targetBuildId}
               viewport={viewport}
               reloadNonce={reloadNonce}
               navigateCommand={privateNavCmd}
             />
           </div>
-        ) : isRunning || hasDirectPastedFrame ? (
+        ) : (isRunning && !privateMode) || hasDirectPastedFrame ? (
           <iframe
             key={`${targetBuildId}-${iframeSrcWithBust}`}
             src={iframeSrcWithBust}
