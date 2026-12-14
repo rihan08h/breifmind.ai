@@ -94,6 +94,13 @@ def push_file_to_active_e2b_sandboxes(build_id: str, relative_path: str, content
     except Exception:
         pass
 
+    try:
+        from .terminal_manager import terminal_manager
+
+        terminal_manager.notify_local_file_write(build_id, clean_path, content)
+    except Exception:
+        logger.debug('TerminalManager incremental sync skipped for %s/%s.', build_id, clean_path)
+
     if not targets:
         return
 
@@ -114,6 +121,13 @@ def push_file_to_active_e2b_sandboxes(build_id: str, relative_path: str, content
 
 def sync_workspace_to_active_e2b_terminals(build_id: str, workspace_root: Path) -> None:
     """Best-effort full workspace sync into any already-open E2B terminals for build_id."""
+    try:
+        from .terminal_manager import terminal_manager
+
+        terminal_manager.notify_local_workspace_bulk_sync(build_id, workspace_root)
+    except Exception:
+        logger.debug('TerminalManager bulk sync skipped for %s.', build_id)
+
     with _ACTIVE_E2B_TERMINALS_LOCK:
         targets = list((_ACTIVE_E2B_TERMINALS.get(build_id) or {}).values())
     if not targets:
@@ -149,6 +163,8 @@ class _NoPreviewRedirect(HTTPRedirectHandler):
 
 
 def _allow_unsafe_local_dev_runtime() -> bool:
+    if os.getenv('ENVIRONMENT', '').strip().lower() == 'production':
+        return False
     return os.getenv('ALLOW_UNSAFE_LOCAL_DEV_RUNTIME', 'false').strip().lower() in ('1', 'true', 'yes')
 
 
@@ -198,8 +214,14 @@ def runtime_isolation_status() -> dict[str, Any]:
         if e2b_configured
         else ('docker_sandbox' if docker_ok else ('local_dev_opt_in' if local_opt_in else 'disabled'))
     )
+    provider_label = (
+        'E2B Sandbox'
+        if e2b_configured
+        else ('Docker Sandbox' if docker_ok else ('Local Dev' if local_opt_in else 'Unavailable'))
+    )
     return {
         'mode': mode,
+        'provider_label': provider_label,
         'isolated': docker_ok or e2b_configured,
         'docker_ready': docker_ok,
         'e2b_configured': e2b_configured,
@@ -209,6 +231,7 @@ def runtime_isolation_status() -> dict[str, Any]:
         'preview_base_domain_configured': bool(os.getenv('PREVIEW_BASE_DOMAIN', '').strip()),
         'preview_origin_isolated': not production,
         'preview_available': preview_runtime_available and not production,
+        'private_browser_available': e2b_configured,
         'preview_public_block_reason': (
             'Public previews are disabled in production until dedicated preview-domain '
             'routing and TLS are implemented and verified.'
@@ -1114,8 +1137,30 @@ class SandboxProcessSupervisor:
                     managed.process.kill()
             return self.status(build_id)
 
-    def restart(self, build_id: str) -> dict[str, Any]:
+    def restart(self, build_id: str, owner_id: Optional[str] = None) -> dict[str, Any]:
         with self._build_lock(build_id):
+            if self is supervisor:
+                from .live_preview import live_preview_manager
+
+                resolved_owner = owner_id or 'local-dev'
+                if owner_id is None:
+                    try:
+                        from .database import db_session, ensure_db_initialized
+                        from .repository import get_agent_build
+
+                        ensure_db_initialized()
+                        with db_session() as db:
+                            rec = get_agent_build(db, build_id)
+                            if rec and rec.created_by:
+                                resolved_owner = rec.created_by
+                    except Exception:
+                        pass
+                self.stop(build_id)
+                return live_preview_manager.start(
+                    build_id,
+                    owner_id=resolved_owner,
+                    force_restart=True,
+                )
             self.stop(build_id)
             return self.start(build_id)
 
