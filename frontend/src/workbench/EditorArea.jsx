@@ -4,6 +4,7 @@ import { useAppStore } from '../store/useAppStore';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import { startBuildProcessRemote } from '../services/api';
 import PreviewView from '../features/PreviewView';
+import VerificationReportView from '../features/VerificationReportView';
 
 function guessLanguage(path = '') {
   const base = path.split('/').pop()?.toLowerCase() || '';
@@ -370,7 +371,19 @@ export default function EditorArea({ onCreateProject, onSwitchProject }) {
     }
 
     if (activeTab.type === 'diff') return <DiffView tab={activeTab} />;
-    if (activeTab.type === 'preview') return <PreviewView buildId={activeTab.buildId} />;
+    if (activeTab.type === 'verification') {
+      return <VerificationReportView key={activeTab.id} projectId={activeTab.projectId} />;
+    }
+    if (activeTab.type === 'preview') {
+      return (
+        <PreviewView
+          key={activeTab.id}
+          buildId={activeTab.buildId}
+          tabId={activeTab.id}
+          initialUrl={activeTab.initialUrl || ''}
+        />
+      );
+    }
     return (
       <WelcomeView
         onCreateProject={onCreateProject}
