@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import hashlib
 import inspect
 import json
 import logging
@@ -44,6 +45,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from .agent_orchestrator import build_safe_subprocess_env
 from .coding_agent import AgentWorkspace
+from .source_integrity import module_errors, restore_storefront
 from .database import db_session, ensure_db_initialized
 from .repository import now_iso
 from .terminal_manager import (
@@ -488,6 +490,7 @@ class LivePreviewManager:
         candidate_id: Optional[str] = None,
         prefer_private_browser: Optional[bool] = None,
         force_restart: bool = False,
+        auto_repair: bool = False,
     ) -> dict[str, Any]:
         """Start (or safely reuse) supervised preview services using the centralized launch engine."""
         from .sandbox_runtime import runtime_isolation_status
@@ -583,10 +586,17 @@ class LivePreviewManager:
                 self._sessions[build_id] = sess
 
             try:
-                # Deterministic workspace repair (missing frontend/index.html, recursive npm scripts,
-                # missing pure-JS declared packages) BEFORE launching runtime — preserves all valid files!
+                # Deterministic workspace repair (incomplete storefront recovery, missing frontend/index.html,
+                # recursive npm scripts, missing pure-JS declared packages) BEFORE launching runtime!
+                restored = restore_storefront(ws) if chosen.id == 'root-vite' else []
+                if restored:
+                    sess.repairs_applied.append(
+                        'Completed the missing storefront modules and fixed cart totals. '
+                        'The sample catalog uses demo checkout only.'
+                    )
                 needs_repair = (
-                    any(s.needs_html_repair for s in chosen.services)
+                    bool(restored)
+                    or any(s.needs_html_repair for s in chosen.services)
                     or bool(chosen.missing_packages)
                     or any('recursive' in err.lower() for err in plan.validation_errors)
                 )
@@ -595,9 +605,10 @@ class LivePreviewManager:
                     t_rep = time.perf_counter()
                     repair_report = repair_workspace_deterministic(ws, plan=plan)
                     sess.timings_ms['deterministic_repair_ms'] = round((time.perf_counter() - t_rep) * 1000, 1)
-                    if repair_report.repaired:
+                    if repair_report.repaired or restored:
                         sess.repairs_applied.extend(repair_report.actions)
                         ws.sync_to_database(replace=True)
+                        self._sync_repaired_build_files_in_db(ws)
                         # Re-evaluate launch plan after deterministic repair
                         plan = detect_workspace_launch_plan(
                             ws.root,
@@ -618,10 +629,90 @@ class LivePreviewManager:
                                 updated_by=owner_id,
                             )
 
-                if target_mode in ('e2b_proxy', 'e2b_private_browser'):
-                    self._run_e2b_preview(sess, ws, chosen, t0)
-                else:
-                    self._run_local_preview(sess, ws, chosen, t0)
+                # Preflight check on transitive Vite module imports before allocating an E2B sandbox.
+                preflight_repaired = False
+                entries = [
+                    (Path(s.cwd_rel) / s.entry_script_rel).as_posix()
+                    for s in chosen.services if s.kind.startswith('vite') and s.entry_script_rel
+                ]
+                if entries:
+                    sess.set_stage('validating_workspace')
+                    issues = module_errors(ws.root, ws.list_files(), entries)
+                    if issues and auto_repair:
+                        detail = ' '.join(issues[:8])
+                        preflight_actions = self._attempt_application_repair(
+                            sess, ws, chosen, 'Incomplete Vite source. ' + detail
+                        )
+                        if preflight_actions:
+                            preflight_repaired = True
+                            sess.repairs_applied.extend(preflight_actions)
+                            # Re-run deterministic dep repair in case AI repair imported a new package
+                            plan = detect_workspace_launch_plan(
+                                ws.root,
+                                persisted_choice=candidate_id or persisted_choice,
+                                persisted_revision=None,
+                                use_cache=False,
+                            )
+                            det2 = repair_workspace_deterministic(ws, plan=plan)
+                            if det2.repaired:
+                                sess.repairs_applied.extend(det2.actions)
+                                ws.sync_to_database(replace=True)
+                                self._sync_repaired_build_files_in_db(ws)
+                                plan = detect_workspace_launch_plan(
+                                    ws.root,
+                                    persisted_choice=candidate_id or persisted_choice,
+                                    persisted_revision=None,
+                                    use_cache=False,
+                                )
+                            chosen = next((c for c in plan.candidates if c.id == chosen.id), plan.selected)
+                            if chosen is None:
+                                raise RuntimeError('No runnable application target remained after preflight repair.')
+                            sess.revision_hash = plan.revision_hash
+                            sess.execution_plan = plan.execution_plan
+                            entries = [
+                                (Path(s.cwd_rel) / s.entry_script_rel).as_posix()
+                                for s in chosen.services if s.kind.startswith('vite') and s.entry_script_rel
+                            ]
+                            issues = module_errors(ws.root, ws.list_files(), entries)
+                    if issues:
+                        detail = ' '.join(issues[:8])
+                        sess.record_check('js_rendering', 'failed', detail=detail)
+                        raise RuntimeError(
+                            'Incomplete Vite source. ' + detail + ' Correct these files or ask the agent to complete them.'
+                        )
+
+                def _launch_once(active_chosen: LaunchCandidate) -> None:
+                    if target_mode in ('e2b_proxy', 'e2b_private_browser'):
+                        self._run_e2b_preview(sess, ws, active_chosen, t0)
+                    else:
+                        self._run_local_preview(sess, ws, active_chosen, t0)
+
+                try:
+                    _launch_once(chosen)
+                except Exception as first_exc:
+                    if not (auto_repair and not preflight_repaired and classify_preview_error(str(first_exc)) == 'application'):
+                        raise
+                    repair_actions = self._attempt_application_repair(sess, ws, chosen, str(first_exc))
+                    if not repair_actions:
+                        raise
+                    sess.repairs_applied.extend(repair_actions)
+                    # Stop ONLY the broken preview processes while preserving the live E2B sandbox & node_modules!
+                    self._cleanup_failed_session(
+                        sess,
+                        release_lease=target_mode not in ('e2b_proxy', 'e2b_private_browser'),
+                    )
+                    plan = detect_workspace_launch_plan(
+                        ws.root,
+                        persisted_choice=candidate_id or persisted_choice,
+                        persisted_revision=None,
+                        use_cache=False,
+                    )
+                    chosen = next((c for c in plan.candidates if c.id == chosen.id), plan.selected)
+                    if chosen is None:
+                        raise RuntimeError('No runnable application target remained after automatic repair.') from first_exc
+                    sess.revision_hash = plan.revision_hash
+                    sess.execution_plan = plan.execution_plan
+                    _launch_once(chosen)
 
                 sess.timings_ms['total_start_ms'] = round((time.perf_counter() - t0) * 1000, 1)
                 return sess.to_status_dict()
@@ -636,6 +727,160 @@ class LivePreviewManager:
                 # Clean up managed preview processes on failure WITHOUT touching user terminals
                 self._cleanup_failed_session(sess)
                 raise
+
+    # ------------------------------------------------------------------ #
+    # Bounded Execution-Driven Auto-Repair for Application Code Failures
+    # ------------------------------------------------------------------ #
+
+    def _sync_repaired_build_files_in_db(self, ws: AgentWorkspace) -> None:
+        """Keep agent_builds.files in sync with workspace_files after automatic preview repair."""
+        try:
+            from .repository import get_agent_build, save_agent_build
+
+            with db_session() as db:
+                rec = get_agent_build(db, ws.project_id)
+                if rec is not None:
+                    rec.files = ws.list_files()
+                    rec.updated_at = now_iso()
+                    save_agent_build(db, rec)
+        except Exception:
+            logger.debug('Could not refresh agent_builds file list after preview repair.', exc_info=True)
+
+    def _attempt_application_repair(
+        self,
+        sess: ManagedPreviewSession,
+        ws: AgentWorkspace,
+        chosen: LaunchCandidate,
+        err_text: str,
+    ) -> list[str]:
+        """Attempt ONE bounded deterministic or AI-assisted repair for an application compile/runtime error.
+
+        Never runs for infrastructure, auth, quota, or E2B errors. Preserves all valid files.
+        """
+        from .workspace_detector import _NATIVE_BLOCKLIST, clear_launch_plan_cache, find_broken_relative_imports
+
+        sess.set_stage('repairing_application')
+        t_rep = time.perf_counter()
+        combined_diag = err_text + '\n' + '\n'.join(sess.logs[-25:])
+
+        # 1. Fast zero-LLM deterministic fix: missing bare npm package reported by Vite / Node
+        pkg_matches = re.findall(
+            r"""(?:Failed to resolve import|Cannot find package|Cannot find module)\s+['"]([^'"\s]+)['"]""",
+            combined_diag,
+        )
+        missing_bare: list[str] = []
+        for spec in pkg_matches:
+            if spec.startswith(('.', '/', 'http://', 'https://', 'node:', 'virtual:', '@/', '~/', '#')):
+                continue
+            pkg_name = '/'.join(spec.split('/')[:2]) if spec.startswith('@') else spec.split('/')[0]
+            if (
+                pkg_name
+                and pkg_name.lower() not in _NATIVE_BLOCKLIST
+                and re.fullmatch(r'(?:@[a-z0-9._-]+/)?[a-z0-9._-]+', pkg_name, re.I)
+                and pkg_name not in missing_bare
+            ):
+                missing_bare.append(pkg_name)
+
+        if missing_bare:
+            target_svc = next((s for s in chosen.services if s.role in ('frontend', 'backend')), None)
+            rel_dir = target_svc.cwd_rel if target_svc else '.'
+            pkg_rel = 'package.json' if rel_dir == '.' else f'{rel_dir}/package.json'
+            pkg_path = ws.root / pkg_rel
+            if pkg_path.is_file():
+                try:
+                    pkg_data = json.loads(pkg_path.read_text(encoding='utf-8'))
+                    deps = pkg_data.setdefault('dependencies', {})
+                    added: list[str] = []
+                    for name in missing_bare:
+                        if name not in deps and name not in (pkg_data.get('devDependencies') or {}):
+                            deps[name] = 'latest'
+                            added.append(name)
+                    if added:
+                        ws.write_file(pkg_rel, json.dumps(pkg_data, indent=2) + '\n')
+                        ws.sync_to_database(replace=True)
+                        self._sync_repaired_build_files_in_db(ws)
+                        clear_launch_plan_cache()
+                        sess.timings_ms['auto_repair_ms'] = round((time.perf_counter() - t_rep) * 1000, 1)
+                        return [f'Added missing package(s) {", ".join(added)} to {pkg_rel}.']
+                except Exception:
+                    logger.debug('Deterministic missing-package repair skipped.', exc_info=True)
+
+        # 2. Targeted AI code repair (bounded to 1 invocation)
+        try:
+            from .coding_agent import answer_with_agent_async
+
+            def _workspace_file_hashes() -> dict[str, str]:
+                hashes: dict[str, str] = {}
+                for rel in ws.list_files():
+                    p = ws.root / rel
+                    try:
+                        hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+                    except OSError:
+                        pass
+                return hashes
+
+            before_hashes = _workspace_file_hashes()
+            broken_imports = find_broken_relative_imports(ws.root)
+            existing_files = ws.list_files()
+            log_excerpt = '\n'.join(sess.logs[-25:])[-1800:]
+            broken_note = (
+                '\nDetected missing relative imports:\n- ' + '\n- '.join(broken_imports)
+                if broken_imports
+                else ''
+            )
+            repair_prompt = (
+                'Live preview verification failed with an application compile or runtime error.\n\n'
+                f'EXACT ERROR:\n{err_text[:1200]}\n'
+                f'{broken_note}\n\n'
+                f'RECENT SERVER / COMPILER LOGS:\n{log_excerpt or "(no extra logs)"}\n\n'
+                f'CURRENT WORKSPACE FILES:\n{json.dumps(existing_files)}\n\n'
+                'INSTRUCTIONS:\n'
+                '1. Use `read_project_file` on the failing source file(s) (e.g., src/App.tsx, src/main.tsx, package.json) to inspect the exact bug.\n'
+                '2. Fix the exact syntax error, missing local component/module import, TypeScript/JSX issue, CSS error, or runtime crash using `write_project_file`.\n'
+                '3. Preserve all existing valid files and application features; do NOT regenerate unrelated files from scratch.\n'
+                '4. Never add native C++ npm packages (sqlite3, better-sqlite3, bcrypt). Ensure the app renders a complete, non-blank UI with zero Vite overlay or JS errors.'
+            )
+
+            def _run_repair_coro() -> dict[str, Any]:
+                return asyncio.run(
+                    answer_with_agent_async(
+                        message=repair_prompt,
+                        project_id=ws.project_id,
+                        linked_project_id=ws.linked_project_id,
+                        history=[],
+                        task='repair',
+                        approved_context_supplied=True,
+                    )
+                )
+
+            try:
+                asyncio.get_running_loop()
+                # Offload to a clean thread if somehow invoked from an active event loop.
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    repair_res = pool.submit(_run_repair_coro).result(timeout=120)
+            except RuntimeError:
+                repair_res = _run_repair_coro()
+
+            after_hashes = _workspace_file_hashes()
+            changed_files = sorted(
+                k for k in (set(before_hashes) | set(after_hashes))
+                if before_hashes.get(k) != after_hashes.get(k)
+            )
+            sess.timings_ms['auto_repair_ms'] = round((time.perf_counter() - t_rep) * 1000, 1)
+            if changed_files:
+                ws.sync_to_database(replace=True)
+                self._sync_repaired_build_files_in_db(ws)
+                clear_launch_plan_cache()
+                model_used = repair_res.get('model_used') or 'AI repair'
+                return [
+                    f'AI auto-repaired {", ".join(changed_files[:4])} ({model_used}) after preview error.'
+                ]
+        except Exception as repair_exc:
+            logger.warning('Automatic preview code repair failed for %s: %s', sess.build_id, repair_exc)
+            sess.timings_ms['auto_repair_ms'] = round((time.perf_counter() - t_rep) * 1000, 1)
+        return []
 
     # ------------------------------------------------------------------ #
     # Shared E2B Sandbox Preview (e2b_proxy AND e2b_private_browser)
@@ -1452,26 +1697,43 @@ print(json.dumps({{
             sess.record_check('interactive_browser', 'failed', detail=vlog[-240:] or last_viewer_err, duration_ms=br_ms)
             raise RuntimeError(f'Private browser initialization failed: {last_viewer_err}' + (f' ({vlog[-200:]})' if vlog else ''))
 
+        sess.record_check('preview_transport', 'passed', detail='Authenticated E2B Private Browser TLS/WSS relay ready', duration_ms=br_ms, http_status=200)
         sess.set_stage('running_functional_checks')
         sess.verification = viewer_payload.get('verification') or {}
         sess.verified = bool(viewer_payload.get('verified'))
         if not sess.verified:
+            _, fe_log_out, _ = _e2b_run(sandbox, 'tail -n 30 /home/user/.briefmind-runtime/frontend.log 2>/dev/null || true', timeout=5)
+            fe_log = fe_log_out.strip()
+            if fe_log:
+                sess.logs.extend(fe_log.splitlines()[-25:])
             reasons: list[str] = []
-            if sess.verification.get('viteOverlay'):
+            overlay_msg = (
+                sess.verification.get('viteOverlayMessage')
+                or sess.verification.get('overlayError')
+                or ''
+            ).strip()
+            if overlay_msg:
+                reasons.append(f'Vite compile error: {overlay_msg[:360]}')
+            elif sess.verification.get('viteOverlay'):
                 reasons.append('Vite error overlay detected')
             if not sess.verification.get('nonBlank'):
                 reasons.append('Blank page rendered (no visible DOM content)')
             if sess.verification.get('pageErrors'):
                 reasons.append(f"JS page errors: {sess.verification['pageErrors'][0]}")
             if sess.verification.get('failedAssets'):
-                reasons.append(f"Failed assets: {sess.verification['failedAssets'][0]}")
+                fa0 = sess.verification['failedAssets'][0]
+                if isinstance(fa0, dict) and fa0.get('detail'):
+                    reasons.append(f"Failed asset {fa0.get('url')} (HTTP {fa0.get('status')}): {str(fa0['detail'])[:260]}")
+                else:
+                    reasons.append(f"Failed assets: {fa0}")
             if sess.verification.get('apiCheck') and not sess.verification['apiCheck'].get('ok'):
                 reasons.append(f"API check failed: {sess.verification['apiCheck']}")
             reason_str = '; '.join(reasons) or 'Application did not pass interactive browser verification.'
+            if any(sess.verification.get(key) for key in ('viteOverlay', 'failedAssets', 'pageErrors')) or not sess.verification.get('nonBlank'):
+                sess.record_check('js_rendering', 'failed', detail=reason_str)
             sess.record_check('interactive_browser', 'failed', detail=reason_str, duration_ms=br_ms)
             raise RuntimeError(f'Interactive browser verification failed: {reason_str}')
 
-        sess.record_check('preview_transport', 'passed', detail='Authenticated E2B Private Browser TLS/WSS relay ready', duration_ms=br_ms, http_status=200)
         sess.record_check('interactive_browser', 'passed', detail='Headless Chromium verified non-blank DOM, zero JS errors, and live API', duration_ms=br_ms)
         sess.set_stage('preview_ready')
 
