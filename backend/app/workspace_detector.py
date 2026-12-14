@@ -22,6 +22,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -54,7 +55,7 @@ _NATIVE_BLOCKLIST = frozenset({
 })
 
 _IMPORT_RE = re.compile(
-    r"""(?:import\s+(?:[^'"]+\s+from\s+)?|require\s*\(\s*)['"]([^'"\s]+)['"]""",
+    r"""(?:(?:import|export)\s+(?:type\s+)?(?:[\s\S]{1,400}?\s+from\s+)?|require\s*\(\s*)['"]([^'"\s]+)['"]""",
     re.MULTILINE,
 )
 _SCRIPT_SRC_RE = re.compile(
@@ -230,7 +231,7 @@ def install_command_for(package_manager: str, directory: Path) -> str:
             return 'python3 -m pip install --no-cache-dir -r requirements.txt'
         return 'python3 -m pip install --no-cache-dir .'
     if _npm_lockfile_consistent(directory):
-        return 'npm ci --no-audit --no-fund'
+        return 'npm ci --no-audit --no-fund || npm install --no-audit --no-fund'
     return 'npm install --no-audit --no-fund'
 
 
@@ -324,6 +325,71 @@ def _detect_mount_element_id(entry_file: Optional[Path]) -> str:
     return 'root'
 
 
+_TS_JS_SOURCE_EXTS = frozenset({'.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'})
+_RELATIVE_RESOLVE_EXTS = ('', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json', '.css', '.scss')
+
+
+def _collect_app_source_files(app_dir: Path, *, max_files: int = 80) -> list[Path]:
+    """Collect JS/TS/JSX/TSX source files inside an app directory (prioritizing src/)."""
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for base in (app_dir / 'src', app_dir):
+        if not base.is_dir():
+            continue
+        for current, dirs, filenames in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_DIRS and not d.startswith('.'))
+            # Avoid scanning sibling sub-apps when walking app_dir root directly
+            if base == app_dir and Path(current) == app_dir:
+                dirs[:] = [d for d in dirs if d in ('src', 'app', 'pages', 'components', 'lib', 'hooks', 'utils', 'config', 'types', 'routes')]
+            for fname in sorted(filenames):
+                p = Path(current) / fname
+                if p.suffix.lower() in _TS_JS_SOURCE_EXTS and p not in seen:
+                    seen.add(p)
+                    files.append(p)
+                    if len(files) >= max_files:
+                        return files
+    return files
+
+
+def find_broken_relative_imports(app_dir: Path) -> list[str]:
+    """Detect missing relative ES module imports (e.g., `./components/Foo`) across JS/TS files."""
+    broken: list[str] = []
+    for src_file in _collect_app_source_files(app_dir):
+        try:
+            text = src_file.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        # Strip line/block comments before scanning imports
+        cleaned = re.sub(r'/\*[\s\S]*?\*/', '', text)
+        cleaned = re.sub(r'//[^\n]*', '', cleaned)
+        for match in _IMPORT_RE.finditer(cleaned):
+            spec = match.group(1).strip()
+            if not spec.startswith('.'):
+                continue
+            target_base = (src_file.parent / spec).resolve()
+            try:
+                target_base.relative_to(app_dir.resolve())
+            except ValueError:
+                continue
+            found = False
+            for ext in _RELATIVE_RESOLVE_EXTS:
+                cand = Path(str(target_base) + ext) if ext else target_base
+                if cand.is_file():
+                    found = True
+                    break
+            if not found and target_base.is_dir():
+                for idx_ext in ('.tsx', '.ts', '.jsx', '.js', '.mjs'):
+                    if (target_base / f'index{idx_ext}').is_file():
+                        found = True
+                        break
+            if not found:
+                rel_src = src_file.relative_to(app_dir).as_posix()
+                broken.append(f'{rel_src} imports missing local module "{spec}"')
+                if len(broken) >= 8:
+                    return broken
+    return broken
+
+
 def _extract_bare_packages(js_path: Path) -> set[str]:
     if not js_path.is_file():
         return set()
@@ -331,13 +397,19 @@ def _extract_bare_packages(js_path: Path) -> set[str]:
         text = js_path.read_text(encoding='utf-8', errors='replace')
     except Exception:
         return set()
+    # Strip comments so prose/URLs in comments never look like bare packages
+    cleaned = re.sub(r'/\*[\s\S]*?\*/', '', text)
+    cleaned = re.sub(r'//[^\n]*', '', cleaned)
     found: set[str] = set()
-    for match in _IMPORT_RE.finditer(text):
+    for match in _IMPORT_RE.finditer(cleaned):
         spec = match.group(1).strip()
-        if not spec or spec.startswith(('.', '/', 'http://', 'https://', 'data:', 'node:')):
+        if (
+            not spec
+            or spec.startswith(('.', '/', 'http://', 'https://', 'data:', 'node:', 'virtual:', '@/', '~/', '#'))
+        ):
             continue
         pkg_name = '/'.join(spec.split('/')[:2]) if spec.startswith('@') else spec.split('/')[0]
-        if pkg_name in _NODE_BUILTINS:
+        if pkg_name in _NODE_BUILTINS or not re.fullmatch(r'(?:@[a-z0-9._-]+/)?[a-z0-9._-]+', pkg_name, re.I):
             continue
         found.add(pkg_name)
     return found
@@ -712,14 +784,7 @@ def detect_workspace_launch_plan(
 
                 fe_cfg = _find_vite_config(sub_dir) or _find_vite_config(workspace_root)
                 fe_cfg_rel = fe_cfg.relative_to(workspace_root).as_posix() if fe_cfg else None
-                fe_entries = [
-                    p for p in (
-                        sub_dir / 'src' / 'main.jsx', sub_dir / 'src' / 'main.tsx',
-                        sub_dir / 'src' / 'main.js', sub_dir / 'src' / 'main.ts',
-                        sub_dir / 'src' / 'App.jsx', sub_dir / 'src' / 'App.tsx',
-                    )
-                    if p.is_file()
-                ]
+                fe_entries = _collect_app_source_files(sub_dir)
                 sub_missing = _check_missing_manifest_deps(sub_dir, sub_pkg, fe_entries)
                 fe_svc = ServicePlan(
                     role='frontend',
@@ -958,13 +1023,7 @@ def detect_workspace_launch_plan(
             )
         if root_html.is_file():
             validation_errors.extend(_validate_html_assets(root_html, workspace_root, workspace_root))
-        root_fe_entries = [
-            p for p in (
-                workspace_root / 'src' / 'main.jsx', workspace_root / 'src' / 'main.tsx',
-                workspace_root / 'src' / 'App.jsx', workspace_root / 'src' / 'App.tsx',
-            )
-            if p.is_file()
-        ]
+        root_fe_entries = _collect_app_source_files(workspace_root)
         root_fe_missing = _check_missing_manifest_deps(workspace_root, root_pkg, root_fe_entries) if root_pkg else []
         candidates.append(
             LaunchCandidate(
@@ -1540,6 +1599,7 @@ export default async function briefmindViteAdapter(env) {{
       }} catch {{}}
     }}
   }}
+  const hasReactPlugin = plugins.length > 0;
   const bridgePlugin = createIframeApiBridgePlugin();
   if (bridgePlugin) {{
     plugins.push(bridgePlugin);
@@ -1555,6 +1615,7 @@ export default async function briefmindViteAdapter(env) {{
     root: effectiveRoot,
     base: TARGET_BASE,
     plugins,
+    ...(hasReactPlugin ? {{}} : {{ esbuild: {{ jsx: 'automatic', ...((baseCfg && baseCfg.esbuild) || {{}}) }} }}),
     server: {{
       ...existingServer,
       host: '0.0.0.0',
