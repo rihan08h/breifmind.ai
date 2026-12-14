@@ -936,7 +936,7 @@ print('NONE')
                     )
                 _, start_out, _ = _e2b_run(
                     sandbox,
-                    f'setsid sh -lc "cd \\"{be_dir}\\" && PORT={be_port} HOST=0.0.0.0 {be_cmd}" '
+                    f'setsid sh -c "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH; cd \\"{be_dir}\\" && PORT={be_port} HOST=0.0.0.0 {be_cmd}" '
                     f'> /home/user/.briefmind-runtime/backend.log 2>&1 < /dev/null & pid=$!; echo $pid >> /home/user/.briefmind-runtime/preview.pgid; echo $pid',
                     timeout=15,
                 )
@@ -1068,7 +1068,7 @@ raise SystemExit(1)
                 )
                 _, fe_start_out, _ = _e2b_run(
                     sandbox,
-                    f'setsid sh -lc {shlex.quote(vite_launch)} '
+                    f'setsid sh -c {shlex.quote(vite_launch)} '
                     f'> /home/user/.briefmind-runtime/frontend.log 2>&1 < /dev/null & pid=$!; echo $pid >> /home/user/.briefmind-runtime/preview.pgid; echo $pid',
                     timeout=15,
                 )
@@ -1079,7 +1079,7 @@ raise SystemExit(1)
                 next_launch = f'cd "{fe_cwd}" && PORT={fe_port} HOSTNAME=0.0.0.0 npx --no-install next dev -H 0.0.0.0 -p {fe_port}'
                 _, fe_start_out, _ = _e2b_run(
                     sandbox,
-                    f'setsid sh -lc {shlex.quote(next_launch)} '
+                    f'setsid sh -c {shlex.quote(next_launch)} '
                     f'> /home/user/.briefmind-runtime/frontend.log 2>&1 < /dev/null & pid=$!; echo $pid >> /home/user/.briefmind-runtime/preview.pgid; echo $pid',
                     timeout=15,
                 )
@@ -1089,7 +1089,7 @@ raise SystemExit(1)
                 static_host = '127.0.0.1' if sess.mode == 'e2b_private_browser' else '0.0.0.0'
                 _, fe_start_out, _ = _e2b_run(
                     sandbox,
-                    f'setsid sh -lc "cd \\"{fe_cwd}\\" && python3 -m http.server {fe_port} --bind {static_host}" '
+                    f'setsid sh -c "cd \\"{fe_cwd}\\" && python3 -m http.server {fe_port} --bind {static_host}" '
                     f'> /home/user/.briefmind-runtime/frontend.log 2>&1 < /dev/null & pid=$!; echo $pid >> /home/user/.briefmind-runtime/preview.pgid; echo $pid',
                     timeout=15,
                 )
@@ -1388,6 +1388,7 @@ print(json.dumps({{
             'elif [ -d /tmp/bm-pw/browsers ]; then echo /tmp/bm-pw/browsers; fi)}'
         )
         launch = (
+            f'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH '
             f'{node_path_env} {browsers_env} BRIEFMIND_VIEWER_PORT={VIEWER_CONTROLLER_PORT} '
             f'BRIEFMIND_PREVIEW_TARGET_URL={shlex.quote(target_loopback_url)} '
             f'BRIEFMIND_VIEWER_SECRET={shlex.quote(sess.viewer_secret)} '
@@ -1395,7 +1396,7 @@ print(json.dumps({{
         )
         _e2b_run(
             sandbox,
-            f'setsid sh -lc {shlex.quote(launch)} '
+            f'setsid sh -c {shlex.quote(launch)} '
             f'> /home/user/.briefmind-runtime/viewer.log 2>&1 < /dev/null & echo $! >> /home/user/.briefmind-runtime/preview.pgid',
             timeout=15,
         )
@@ -1408,16 +1409,28 @@ print(json.dumps({{
         if sess.viewer_token:
             viewer_headers['e2b-traffic-access-token'] = sess.viewer_token
 
-        deadline = time.monotonic() + 28.0
+        # Wait up to 28s for viewer HTTP to respond, extending to 45s once Chromium/page
+        # load is actively progressing on cold multi-module React/TypeScript builds.
+        soft_deadline = time.monotonic() + 28.0
+        hard_deadline = time.monotonic() + 45.0
+        saw_viewer_health = False
+        last_viewer_stage = 'starting'
         last_viewer_err = 'Private browser viewer did not become ready before deadline'
         viewer_payload: Optional[dict[str, Any]] = None
-        while time.monotonic() < deadline:
+        while time.monotonic() < (hard_deadline if saw_viewer_health else soft_deadline):
             st, _, body, err = _http_get_once(viewer_url, headers=viewer_headers, timeout=3.0, bypass_env_proxy=False)
             if st == 200:
+                saw_viewer_health = True
                 try:
                     data = json.loads(body)
                 except Exception:
                     data = {}
+                if data.get('stage'):
+                    last_viewer_stage = str(data.get('stage'))
+                    last_viewer_err = (
+                        f'Private browser viewer timed out during stage "{last_viewer_stage}" '
+                        f'({data.get("initElapsedMs", 0)} ms elapsed)'
+                    )
                 if data.get('stage') == 'viewer_error':
                     last_viewer_err = data.get('error') or 'Chromium viewer crashed during initialization'
                     break
