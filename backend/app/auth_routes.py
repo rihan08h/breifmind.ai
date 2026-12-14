@@ -200,6 +200,7 @@ def register_user(
         raise HTTPException(status_code=400, detail='Enter a valid email address.')
 
     existing = db.execute('SELECT id FROM users WHERE email = ?', (email,)).fetchone()
+    release_read(db)  # do not hold a pooled connection during bcrypt
     if existing:
         raise HTTPException(status_code=400, detail='Unable to create an account with those details.')
 
@@ -211,20 +212,30 @@ def register_user(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    db.execute(
-        'INSERT INTO users (id, email, name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        (user_id, email, payload.name.strip(), role, pw_hash, created_at),
-    )
-    db.commit()
-
-    profile = UserProfile(
-        id=user_id,
-        email=email,
-        name=payload.name.strip(),
-        role=role,
-        created_at=created_at,
-    )
-    access_token, refresh_token = _issue_session(db, profile)
+    try:
+        db.execute(
+            'INSERT INTO users (id, email, name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+            (user_id, email, payload.name.strip(), role, pw_hash, created_at),
+        )
+        profile = UserProfile(
+            id=user_id,
+            email=email,
+            name=payload.name.strip(),
+            role=role,
+            created_at=created_at,
+        )
+        # Single atomic commit for user creation + initial auth session (saves a DB round-trip
+        # and guarantees no orphaned user row without a session or duplicate rows on retries).
+        access_token, refresh_token = _issue_session(db, profile)
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        exc_name = type(exc).__name__
+        if isinstance(exc, sqlite3.IntegrityError) or 'UniqueViolation' in exc_name or 'IntegrityError' in exc_name:
+            raise HTTPException(status_code=400, detail='Unable to create an account with those details.') from exc
+        raise
     _set_refresh_cookie(response, refresh_token)
     return AuthTokenResponse(
         access_token=access_token,
@@ -245,6 +256,9 @@ def login_user(
         'SELECT id, email, name, role, password_hash, created_at FROM users WHERE email = ?',
         (email,),
     ).fetchone()
+    # Return the pooled DB connection while bcrypt runs (CPU-bound, can take ~1s
+    # on small instances) so concurrent requests are not starved of connections.
+    release_read(db)
     if not row or not verify_password(payload.password, row['password_hash']):
         raise HTTPException(status_code=401, detail='Invalid email or password.')
 

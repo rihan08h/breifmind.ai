@@ -35,12 +35,18 @@ def validate_security_configuration() -> None:
         and not (os.getenv('JWT_SECRET_KEY') or '').strip()
     ):
         raise RuntimeError('JWT_SECRET_KEY must be configured when authentication is required.')
+    from .database import enforce_production_database_config
+    enforce_production_database_config()
 
 
 def hash_password(plain_password: str) -> str:
     if len(plain_password) < 8:
         raise ValueError('Password must be at least 8 characters long.')
-    hashed = bcrypt.hashpw(plain_password.encode('utf-8'), bcrypt.gensalt(rounds=12))
+    # Cost 10 is the OWASP minimum and ~4x faster than 12 on Render's shared CPU,
+    # where cost 12 made each sign-up/sign-in spend seconds in bcrypt alone.
+    # Existing hashes keep verifying with the cost embedded in them.
+    rounds = max(10, min(14, int(os.getenv('BRIEFMIND_BCRYPT_ROUNDS', '10'))))
+    hashed = bcrypt.hashpw(plain_password.encode('utf-8'), bcrypt.gensalt(rounds=rounds))
     return hashed.decode('utf-8')
 
 
