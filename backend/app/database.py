@@ -1,3 +1,4 @@
+import atexit
 from contextlib import contextmanager
 from pathlib import Path
 import os
@@ -27,13 +28,21 @@ def get_db_path() -> str:
     )
 
 
+def is_production_env() -> bool:
+    return os.getenv('ENVIRONMENT', '').strip().lower() == 'production'
+
+
+def _is_explicit_test_sqlite_override() -> bool:
+    """True only when an isolated test explicitly pins a SQLite path via BRIEFMIND_DB_PATH or DB_PATH."""
+    if os.getenv('BRIEFMIND_DB_PATH'):
+        return True
+    return str(DB_PATH) != str(os.getenv('SQLITE_DB_PATH', str(DEFAULT_DB_PATH)))
+
+
 def get_database_url() -> str:
     """Return configured PostgreSQL / Supabase DATABASE_URL when valid and not overridden by a test DB_PATH."""
-    # BRIEFMIND_DB_PATH is an explicit SQLite override used for isolated tests and local tooling.
-    if os.getenv('BRIEFMIND_DB_PATH'):
-        return ''
-    # If unit tests explicitly override DB_PATH away from the default file, stay on SQLite for test isolation.
-    if str(DB_PATH) != str(os.getenv('SQLITE_DB_PATH', str(DEFAULT_DB_PATH))):
+    # Explicit SQLite override used for isolated tests and local tooling.
+    if _is_explicit_test_sqlite_override():
         return ''
     url = (os.getenv('DATABASE_URL') or '').strip()
     if not url or not url.startswith(('postgresql://', 'postgres://')):
@@ -126,7 +135,33 @@ def _normalize_postgres_url(url: str) -> str:
         if '%' not in password:
             password = quote(password, safe='')
         userinfo = f'{user}:{password}'
-    return f'{scheme}://{userinfo}@{hostpart}{tail}'
+    return _prefer_supabase_transaction_pooler(f'{scheme}://{userinfo}@{hostpart}{tail}')
+
+
+def _prefer_supabase_transaction_pooler(url: str) -> str:
+    """Use Supabase's transaction pooler (6543) instead of the session pooler (5432).
+
+    Session mode pins one Postgres client per open connection and is capped at the
+    pooler's pool_size (15 on small plans). A Render deploy overlap (old + new
+    instance), a local dev server and the worker can exhaust it, which crashes
+    startup with EMAXCONNSESSION and makes sign-in wait on pool timeouts.
+    BriefMind keeps no session state (no advisory locks, LISTEN or SET) and
+    disables prepared statements, so transaction mode is safe.
+    Opt out with BRIEFMIND_SUPABASE_SESSION_POOLER=1.
+    """
+    if os.getenv('BRIEFMIND_SUPABASE_SESSION_POOLER', '').strip().lower() in ('1', 'true', 'yes'):
+        return url
+    if '://' not in url:
+        return url
+    scheme, rest = url.split('://', 1)
+    slash_idx = rest.find('/')
+    authority = rest[:slash_idx] if slash_idx != -1 else rest
+    tail = rest[slash_idx:] if slash_idx != -1 else ''
+    userinfo, sep, hostport = authority.rpartition('@')
+    host, _, port = hostport.partition(':')
+    if host.endswith('.pooler.supabase.com') and port == '5432':
+        return f'{scheme}://{userinfo}{sep}{host}:6543{tail}'
+    return url
 
 
 _PG_POOL: Any = None
@@ -194,10 +229,17 @@ class PostgresConnectionAdapter:
             pass
 
 
+def _pool_bounds() -> tuple[int, int]:
+    max_size = max(1, int(os.getenv('BRIEFMIND_DB_POOL_MAX', '5')))
+    min_size = max(0, min(max_size, int(os.getenv('BRIEFMIND_DB_POOL_MIN', '1'))))
+    return min_size, max_size
+
+
 def _create_pg_pool(pg_pool_mod: Any, clean_url: str) -> Any:
+    min_size, max_size = _pool_bounds()
     return pg_pool_mod.ThreadedConnectionPool(
-        minconn=1,
-        maxconn=10,
+        minconn=min_size,
+        maxconn=max_size,
         dsn=clean_url,
         connect_timeout=10,
         keepalives=1,
@@ -218,27 +260,52 @@ def close_pool():
     with _PG_POOL_LOCK:
         pool, _PG_POOL, _PG_POOL_URL = _PG_POOL, None, ''
     if pool is not None:
-        (pool.close if hasattr(pool, 'close') else pool.closeall)()
+        try:
+            (pool.close if hasattr(pool, 'close') else pool.closeall)()
+        except Exception:
+            pass
+
+
+atexit.register(close_pool)
 
 
 def _connect_postgres(url: str) -> PostgresConnectionAdapter:
     global _PG_POOL, _PG_POOL_URL
     clean_url = _normalize_postgres_url(url)
+    min_size, max_size = _pool_bounds()
     try:
         import psycopg  # type: ignore[import-not-found]
         try:
             from psycopg_pool import ConnectionPool
         except ImportError:
-            return PostgresConnectionAdapter(psycopg.connect(clean_url, connect_timeout=8))
+            return PostgresConnectionAdapter(
+                psycopg.connect(
+                    clean_url,
+                    connect_timeout=10,
+                    prepare_threshold=None,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=5,
+                )
+            )
         with _PG_POOL_LOCK:
             if _PG_POOL is None or _PG_POOL_URL != clean_url:
                 previous = _PG_POOL
                 _PG_POOL = ConnectionPool(
-                    conninfo=clean_url, min_size=0, max_size=int(os.getenv('BRIEFMIND_DB_POOL_MAX', '10')),
+                    conninfo=clean_url,
+                    min_size=min_size,
+                    max_size=max_size,
                     kwargs={'connect_timeout': 10, 'prepare_threshold': None,
                             'keepalives': 1, 'keepalives_idle': 30, 'keepalives_interval': 10,
-                            'keepalives_count': 5}, timeout=8,
-                    check=ConnectionPool.check_connection, open=True,
+                            'keepalives_count': 5},
+                    timeout=float(os.getenv('BRIEFMIND_DB_POOL_TIMEOUT', '15')),
+                    # Return idle server connections quickly so deploy overlaps and
+                    # other processes sharing the Supabase pooler are not starved.
+                    max_idle=float(os.getenv('BRIEFMIND_DB_POOL_MAX_IDLE', '60')),
+                    max_lifetime=1800,
+                    check=ConnectionPool.check_connection,
+                    open=True,
                 )
                 _PG_POOL_URL = clean_url
                 if previous is not None:
@@ -322,13 +389,46 @@ def get_active_db_backend() -> str:
     return 'postgresql' if get_database_url() else 'sqlite'
 
 
+def enforce_production_database_config() -> None:
+    """Fail closed in production instead of silently falling back to ephemeral local SQLite."""
+    if is_production_env() and not get_database_url() and not _is_explicit_test_sqlite_override():
+        raise RuntimeError(
+            'DATABASE_URL must be configured with a valid PostgreSQL connection string in production; '
+            'SQLite fallback is disabled.'
+        )
+
+
 def get_connection() -> Any:
     pg_url = get_database_url()
     if pg_url:
         return _connect_postgres(pg_url)
+    enforce_production_database_config()
     conn = sqlite3.connect(get_db_path(), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def check_database_readiness() -> dict[str, Any]:
+    """Execute a lightweight SELECT 1 readiness check and return sanitized pool & latency telemetry."""
+    enforce_production_database_config()
+    pg_url = get_database_url()
+    backend = 'postgresql' if pg_url else 'sqlite'
+    min_size, max_size = _pool_bounds()
+    normalized = _normalize_postgres_url(pg_url) if pg_url else ''
+    started = perf_counter()
+    with db_session() as conn:
+        row = conn.execute('SELECT 1 AS ok').fetchone()
+        if not row or int(row['ok']) != 1:
+            raise RuntimeError('Database readiness query returned an unexpected result.')
+    latency_ms = round((perf_counter() - started) * 1000, 1)
+    return {
+        'status': 'ok',
+        'backend': backend,
+        'latency_ms': latency_ms,
+        'pool_min': min_size if backend == 'postgresql' else None,
+        'pool_max': max_size if backend == 'postgresql' else None,
+        'transaction_pooler': bool(':6543/' in normalized) if backend == 'postgresql' else False,
+    }
 
 
 @contextmanager
