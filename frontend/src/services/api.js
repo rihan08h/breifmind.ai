@@ -833,6 +833,7 @@ export async function startLivePreviewRemote(buildId, options = {}) {
       candidate_id: options.candidateId || null,
       prefer_private_browser: options.preferPrivateBrowser ?? null,
       force_restart: Boolean(options.forceRestart),
+      auto_repair: options.autoRepair ?? true,
     },
     { timeout: 240000 }
   );
