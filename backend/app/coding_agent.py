@@ -46,7 +46,7 @@ WORKFLOW RULES:
 - NEVER use native C++ npm packages like `sqlite3`, `better-sqlite3`, or `bcrypt` (use localStorage, in-memory/JSON storage, or Node built-in `crypto`/`bcryptjs`), NEVER put `"install": "npm install"` in `package.json`, and NEVER `require()` a `.sql` file.
 - If building a Node/Express server, always bind `process.env.PORT || 3000` on `0.0.0.0`, and create every view template and asset referenced by your routes/HTML.
 - If building a Vite application, always set `server: { host: '0.0.0.0', allowedHosts: true }` in `vite.config.js` so isolated cloud previews never return HTTP 403.
-- When a request is actionable, start implementing instead of only describing a plan. Ask a concise question only when a missing decision prevents safe implementation.
+- When a request is actionable (build, complete, implement, add, update, fix, full-stack), IMMEDIATELY write complete, runnable source files into the workspace using `write_project_file` / `write_multiple_project_files`. NEVER reply with pasted code blocks in chat or a "What would you like to build next?" menu instead of writing actual workspace files. Ask a concise question only when a missing decision prevents safe implementation.
 - Work only inside the provided project workspace. Never create secrets, `.env` files, or API keys in source files, access data outside the workspace, or claim to have run commands or tests.
 - Finish with a concise summary listing the generated files and how they map to the requirements.
 """
@@ -468,6 +468,46 @@ async def _invoke_agent(
         raise CodeAgentError(str(exc), status_code=exc.status_code) from exc
 
 
+_WRITE_TOOLS = frozenset({'write_project_file', 'write_multiple_project_files', 'delete_project_file'})
+_READ_ONLY_QUESTION_RE = re.compile(
+    r'^\s*(?:what|why|how|where|which|who|explain|describe|summarize|list|show\s+me|tell\s+me|inspect|review|check|audit)\b',
+    re.IGNORECASE,
+)
+_ACTIONABLE_CODE_RE = re.compile(
+    r'\b(?:build|create|implement|complete|full[\s-]?stack|add|update|modify|change|fix|repair|refactor|generate|write|make|convert|upgrade|integrate|wire|connect|style|redesign)\b',
+    re.IGNORECASE,
+)
+_SUGGESTION_MENU_RE = re.compile(
+    r'what\s+would\s+you\s+like\s+to\s+(?:build|do|implement|work\s+on)\s+next|let\s+me\s+know\s+(?:what|which)\s+(?:part|feature|option)|which\s+part\s+of\s+the\s+stack',
+    re.IGNORECASE,
+)
+
+
+def _is_actionable_code_request(message: str) -> bool:
+    text = (message or '').strip()
+    if not text:
+        return False
+    if _READ_ONLY_QUESTION_RE.match(text) and not _ACTIONABLE_CODE_RE.search(text):
+        return False
+    return bool(_ACTIONABLE_CODE_RE.search(text))
+
+
+def _did_write_workspace(tool_trace: list[dict[str, Any]]) -> bool:
+    return any(
+        isinstance(item, dict)
+        and item.get('tool') in _WRITE_TOOLS
+        and item.get('status') != 'error'
+        for item in tool_trace
+    )
+
+
+def _response_looks_like_unapplied_code_or_menu(answer: str) -> bool:
+    text = (answer or '').strip()
+    if not text:
+        return False
+    return ('```' in text) or bool(_SUGGESTION_MENU_RE.search(text))
+
+
 async def answer_with_agent_async(
     message: str,
     project_id: str | None = None,
@@ -501,9 +541,35 @@ async def answer_with_agent_async(
         fallback_from = ''
     else:
         answer = raw_result['answer']
-        tool_trace = raw_result.get('tool_trace', [])
+        tool_trace = list(raw_result.get('tool_trace', []))
         model_used = raw_result.get('model_used') or 'unknown'
         fallback_from = raw_result.get('fallback_from') or ''
+
+        # Enforce actual workspace writes when an actionable coding request returned pasted
+        # code blocks / "what would you like to build next?" suggestions without editing files.
+        non_doc_files = [f for f in workspace.list_files() if not f.startswith('docs/') and f != 'README.md']
+        if (
+            task == 'coding'
+            and _is_actionable_code_request(clean_message)
+            and not _did_write_workspace(tool_trace)
+            and (not non_doc_files or _response_looks_like_unapplied_code_or_menu(answer))
+        ):
+            retry_message = (
+                f'{clean_message}\n\n'
+                'IMPORTANT: Your previous response displayed code snippets or next-step suggestions in chat '
+                'without writing files to the workspace. Do NOT paste code blocks in chat or ask '
+                '"What would you like to build next?". Immediately call `write_project_file` or '
+                '`write_multiple_project_files` to write the complete, runnable application files '
+                f'(existing workspace files: {workspace.list_files()}), then concisely list the files you wrote.'
+            )
+            retry_raw = await _invoke_agent(workspace, retry_message, formatted_history, **invoke_kwargs)
+            if isinstance(retry_raw, dict):
+                retry_trace = list(retry_raw.get('tool_trace', []))
+                if _did_write_workspace(retry_trace) or retry_raw.get('answer'):
+                    answer = retry_raw.get('answer') or answer
+                    tool_trace.extend(retry_trace)
+                    model_used = retry_raw.get('model_used') or model_used
+                    fallback_from = retry_raw.get('fallback_from') or fallback_from
 
     return {
         'build_id': workspace.project_id,
