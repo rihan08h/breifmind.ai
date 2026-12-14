@@ -29,6 +29,7 @@ let context = null;
 let page = null;
 let viewport = { width: 1280, height: 800 };
 let stage = 'viewer_starting';
+let initStartedAt = Date.now();
 let lastError = null;
 let frameSeq = 0;
 let lastVerification = {
@@ -97,7 +98,10 @@ async function loadPlaywright() {
 }
 
 async function initBrowser() {
+  initStartedAt = Date.now();
+  stage = 'loading_playwright';
   const chromium = await loadPlaywright();
+  stage = 'launching_chromium';
   browser = await chromium.launch({
     headless: true,
     args: [
@@ -108,6 +112,8 @@ async function initBrowser() {
       '--disable-background-networking',
     ],
   });
+  console.log(`[briefmind-viewer] Chromium launched in ${Date.now() - initStartedAt}ms`);
+  stage = 'creating_page';
   context = await browser.newContext({
     viewport,
     deviceScaleFactor: 1,
@@ -116,16 +122,20 @@ async function initBrowser() {
 
   // Restrict outbound page requests strictly to loopback app & safe data/blob URLs.
   await page.route('**/*', (route) => {
-    const reqUrl = route.request().url();
-    if (
-      new URL(reqUrl).origin === ALLOWED_ORIGIN ||
-      reqUrl.startsWith('data:') ||
-      reqUrl.startsWith('blob:') ||
-      reqUrl.startsWith('about:')
-    ) {
-      return route.continue();
+    try {
+      const reqUrl = route.request().url();
+      if (
+        reqUrl.startsWith('data:') ||
+        reqUrl.startsWith('blob:') ||
+        reqUrl.startsWith('about:') ||
+        new URL(reqUrl).origin === ALLOWED_ORIGIN
+      ) {
+        return route.continue();
+      }
+      return route.abort('blockedbyclient');
+    } catch {
+      return route.abort('blockedbyclient');
     }
-    return route.abort('blockedbyclient');
   });
 
   page.on('pageerror', (err) => {
@@ -145,7 +155,9 @@ async function initBrowser() {
   });
 
   stage = 'loading_app';
-  await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 25000 });
+  await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  console.log(`[briefmind-viewer] DOM loaded in ${Date.now() - initStartedAt}ms`);
+  stage = 'hydrating_app';
   // Wait briefly for SPA hydration only until DOM content is present (static apps proceed immediately).
   await page
     .waitForFunction(
@@ -154,9 +166,10 @@ async function initBrowser() {
         const root = document.querySelector('#root, #app, main, [data-reactroot]');
         return textLen > 0 || (root ? root.children.length > 0 : false);
       },
-      { timeout: 600 }
+      { timeout: 1200 }
     )
     .catch(() => null);
+  stage = 'verifying_page';
   await runVerification();
   stage = lastVerification.verified ? 'app_verified' : 'viewer_ready';
 }
@@ -489,6 +502,7 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({
         ok: Boolean(page) && ['app_verified', 'viewer_ready'].includes(stage),
         stage,
+        initElapsedMs: Date.now() - initStartedAt,
         error: lastError,
         verified: lastVerification.verified,
         verification: lastVerification,
