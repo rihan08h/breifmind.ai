@@ -393,6 +393,41 @@ class ProductionReadinessTests(unittest.TestCase):
         self.assertTrue(res2['ready'])
         self.assertTrue(any('AI auto-repaired' in r for r in res2['repairs_applied']))
 
+    def test_guest_session_works_with_auth_required_and_enforces_isolation(self) -> None:
+        with patch.dict(os.environ, {'AUTH_REQUIRED': 'true'}, clear=False):
+            cfg = self.client.get('/api/auth/config')
+            self.assertEqual(cfg.status_code, 200)
+            self.assertTrue(cfg.json()['guest_enabled'])
+
+            g1 = self.client.post('/api/auth/guest')
+            g2 = self.client.post('/api/auth/guest')
+            self.assertEqual(g1.status_code, 200, g1.text)
+            self.assertEqual(g2.status_code, 200, g2.text)
+            u1, u2 = g1.json()['user'], g2.json()['user']
+            self.assertTrue(u1['id'].startswith('usr-guest-'))
+            self.assertNotEqual(u1['id'], u2['id'])
+
+            # Guest cannot be logged into via password endpoint
+            bad_pw = self.client.post('/api/auth/login', json={'email': u1['email'], 'password': 'Password123!'})
+            self.assertEqual(bad_pw.status_code, 401)
+
+            # Guest 1 creates a project; Guest 2 cannot access it (403)
+            hdr1 = {'Authorization': f"Bearer {g1.json()['access_token']}"}
+            hdr2 = {'Authorization': f"Bearer {g2.json()['access_token']}"}
+            proj = self.client.post('/api/projects/empty', json={'name': 'Guest App'}, headers=hdr1)
+            self.assertEqual(proj.status_code, 200, proj.text)
+            pid = proj.json()['id']
+
+            own_get = self.client.get(f'/api/projects/{pid}', headers=hdr1)
+            self.assertEqual(own_get.status_code, 200)
+            other_get = self.client.get(f'/api/projects/{pid}', headers=hdr2)
+            self.assertEqual(other_get.status_code, 403)
+
+            # Kill switch disables guest access cleanly
+            with patch.dict(os.environ, {'BRIEFMIND_ALLOW_GUEST_ACCESS': 'false'}, clear=False):
+                blocked = self.client.post('/api/auth/guest')
+                self.assertEqual(blocked.status_code, 403)
+
 
 if __name__ == '__main__':
     unittest.main()
