@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useWorkbenchStore } from '../store/useWorkbenchStore';
 import {
+  fetchAgentBuildById,
   fetchBuildProcessStatusRemote,
   fetchLivePreviewStatusRemote,
   fetchWorkspacePlanRemote,
@@ -396,6 +397,12 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
       ...(status || {}),
       running: false,
       ready: false,
+      build_id: targetBuildId,
+      verified: false,
+      failed_stage: null,
+      checks: {},
+      timings_ms: {},
+      repairs_applied: [],
       stage: 'validating_workspace',
       stage_label: STAGE_LABELS.validating_workspace,
       error: null,
@@ -405,9 +412,18 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
         candidateId: opts.candidateId || workspacePlan?.selected_id || null,
         preferPrivateBrowser: opts.preferPrivateBrowser ?? null,
         forceRestart: Boolean(opts.forceRestart),
+        autoRepair: opts.autoRepair ?? true,
       });
       wb.setRuntimeStatus(res);
       if (res?.repairs_applied?.length > 0) {
+        // Refresh the Explorer without switching builds or clobbering editor drafts.
+        fetchAgentBuildById(targetBuildId)
+          .then((record) => {
+            if (useWorkbenchStore.getState().activeBuildId === targetBuildId) {
+              useWorkbenchStore.setState({ buildFiles: record.files || [], buildFolders: record.folders || [] });
+            }
+          })
+          .catch(() => null);
         fetchWorkspacePlanRemote(targetBuildId)
           .then((plan) => setWorkspacePlan(plan))
           .catch(() => null);
@@ -763,7 +779,7 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
       )}
 
       {/* Actionable Failure Banner */}
-      {error && (
+      {!busy && error && (
         <div className="flex items-start justify-between gap-3 border-b border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-[12.5px] text-rose-300">
           <div className="min-w-0 flex-1 break-words">
             {status?.failed_stage && (
@@ -776,10 +792,10 @@ export default function PreviewView({ buildId, initialUrl = '' }) {
           <button
             type="button"
             disabled={busy}
-            onClick={() => handleStart({ forceRestart: true })}
+            onClick={() => handleStart({ forceRestart: true, autoRepair: true })}
             className="shrink-0 rounded-md bg-rose-500/20 px-2.5 py-1 text-[11.5px] font-medium text-rose-100 hover:bg-rose-500/30"
           >
-            Retry
+            {status?.error_class === 'application' ? 'Auto-Fix & Retry' : 'Retry'}
           </button>
         </div>
       )}
