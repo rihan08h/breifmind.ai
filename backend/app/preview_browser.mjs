@@ -142,13 +142,21 @@ async function initBrowser() {
     pageErrors.push(String(err?.message || err).slice(0, 240));
     if (pageErrors.length > 20) pageErrors.shift();
   });
-  page.on('response', (res) => {
+  page.on('response', async (res) => {
     const reqType = res.request().resourceType();
     if (res.status() >= 400 && ['script', 'stylesheet', 'document'].includes(reqType)) {
+      let detail = '';
+      if (res.status() >= 500) {
+        try {
+          const txt = await res.text();
+          detail = txt.replace(/\s+/g, ' ').trim().slice(0, 320);
+        } catch {}
+      }
       failedAssets.push({
         url: res.url().slice(0, 200),
         status: res.status(),
         type: reqType,
+        ...(detail ? { detail } : {}),
       });
       if (failedAssets.length > 20) failedAssets.shift();
     }
@@ -158,15 +166,16 @@ async function initBrowser() {
   await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
   console.log(`[briefmind-viewer] DOM loaded in ${Date.now() - initStartedAt}ms`);
   stage = 'hydrating_app';
-  // Wait briefly for SPA hydration only until DOM content is present (static apps proceed immediately).
+  // Wait briefly for SPA hydration only until DOM content or Vite error overlay appears.
   await page
     .waitForFunction(
       () => {
+        if (document.querySelector('vite-error-overlay')) return true;
         const textLen = (document.body?.innerText || '').trim().length;
         const root = document.querySelector('#root, #app, main, [data-reactroot]');
         return textLen > 0 || (root ? root.children.length > 0 : false);
       },
-      { timeout: 1200 }
+      { timeout: 1800 }
     )
     .catch(() => null);
   stage = 'verifying_page';
@@ -178,12 +187,25 @@ async function runVerification() {
   if (!page) return lastVerification;
   try {
     const domCheck = await page.evaluate(() => {
-      const overlay = Boolean(document.querySelector('vite-error-overlay'));
+      const overlayEl = document.querySelector('vite-error-overlay');
+      const overlay = Boolean(overlayEl);
+      let overlayMessage = '';
+      if (overlayEl && overlayEl.shadowRoot) {
+        const msg = overlayEl.shadowRoot.querySelector('.message-body, .message')?.textContent || '';
+        const file = overlayEl.shadowRoot.querySelector('.file')?.textContent || '';
+        const frame = overlayEl.shadowRoot.querySelector('.frame')?.textContent || '';
+        overlayMessage = [msg, file, frame]
+          .map((s) => s.replace(/\s+/g, ' ').trim())
+          .filter(Boolean)
+          .join(' | ')
+          .slice(0, 500);
+      }
       const textLen = (document.body?.innerText || '').trim().length;
       const rootEl = document.querySelector('#root, #app, main, [data-reactroot]');
-      const rootKids = rootEl ? rootEl.children.length : (document.body?.children.length || 0);
+      const rootKids = (rootEl || document.body)?.querySelectorAll(':scope > :not(script,style,link,template,noscript,vite-error-overlay)').length || 0;
       return {
         overlay,
+        overlayMessage,
         nonBlank: textLen > 0 || rootKids > 0,
         title: document.title || '',
         url: window.location.href,
@@ -220,6 +242,8 @@ async function runVerification() {
       verified,
       nonBlank: domCheck.nonBlank,
       viteOverlay: domCheck.overlay,
+      viteOverlayMessage: domCheck.overlayMessage || '',
+      overlayError: domCheck.overlayMessage || '',
       title: domCheck.title,
       url: domCheck.url,
       pageErrors: [...pageErrors],
