@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
+  Code2,
   LogIn,
   LogOut,
   Moon,
@@ -9,11 +10,13 @@ import {
   PanelRight,
   Search,
   Settings,
+  Sparkles,
   Sun,
 } from 'lucide-react';
 import {
   getAgentProjectZipUrl,
   getPdfExportUrl,
+  getVerificationReportExportUrl,
   restartBuildProcessRemote,
   startBuildProcessRemote,
   stopBuildProcessRemote,
@@ -114,6 +117,15 @@ export default function TopMenuBar({ onSwitchProject }) {
         run: () => window.open(getPdfExportUrl(activeProject.id), '_blank'),
       },
       {
+        label: 'Export Verification Report (MD)',
+        disabled: !activeProject,
+        run: () =>
+          window.open(
+            getVerificationReportExportUrl(activeProject.id, 'markdown', wb.activeBuildId),
+            '_blank'
+          ),
+      },
+      {
         label: 'Download Workspace ZIP',
         disabled: !hasBuild || !hasFiles,
         run: () => window.open(getAgentProjectZipUrl(wb.activeBuildId), '_blank'),
@@ -148,6 +160,16 @@ export default function TopMenuBar({ onSwitchProject }) {
       { label: 'Toggle Bottom Panel', shortcut: 'Ctrl+`', run: () => wb.toggleTerminal() },
       { label: 'Toggle Agent Panel', run: () => wb.toggleAgentPanel() },
       { label: 'Toggle Split Preview', run: () => wb.toggleSplitPreview() },
+      { type: 'sep' },
+      {
+        label: 'Engineering Verification Report',
+        disabled: !activeProject,
+        run: () => wb.openVerificationReport(activeProject.id, activeProject.title),
+      },
+      {
+        label: wb.uiMode === 'product' ? 'Switch to Developer Mode' : 'Switch to Product Mode',
+        run: () => wb.toggleUiMode(),
+      },
     ],
     Run: [
       {
@@ -171,6 +193,11 @@ export default function TopMenuBar({ onSwitchProject }) {
         disabled: !hasBuild,
         run: () => wb.openPreview(wb.activeBuildId),
       },
+      {
+        label: 'New Browser Preview Tab',
+        disabled: !hasBuild,
+        run: () => wb.openPreview(wb.activeBuildId, { createNew: true }),
+      },
     ],
     Terminal: [
       {
@@ -184,6 +211,11 @@ export default function TopMenuBar({ onSwitchProject }) {
       { label: 'Show Terminal', shortcut: 'Ctrl+`', run: () => wb.setActiveBottomTab('terminal') },
       { label: 'Show Output Logs', run: () => wb.setActiveBottomTab('output') },
       { label: 'Show Problems', run: () => wb.setActiveBottomTab('problems') },
+      { type: 'sep' },
+      {
+        label: 'Manage Terminal Sessions...',
+        run: () => wb.setManageTerminalsOpen(true),
+      },
     ],
   };
 
@@ -290,6 +322,33 @@ export default function TopMenuBar({ onSwitchProject }) {
             <ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-[var(--bm-text-muted)]" />
           </div>
         )}
+
+        <button
+          type="button"
+          onClick={() => wb.toggleUiMode()}
+          title={
+            wb.uiMode === 'product'
+              ? 'Switch to Antigravity Developer Mode (files, Monaco editor, terminal)'
+              : 'Switch to Guided Product Mode (Describe → Clarify → Approve → Generate → Verify → Preview)'
+          }
+          className={`flex h-[30px] items-center gap-1.5 rounded-[7px] border px-2.5 text-[12px] font-medium transition-colors ${
+            wb.uiMode === 'product'
+              ? 'border-[var(--bm-accent)] bg-[var(--bm-accent-subtle)] text-[var(--bm-accent)]'
+              : 'border-[var(--bm-border-strong)] bg-[var(--bm-composer)] text-[var(--bm-text-secondary)] hover:text-[var(--bm-text-bright)]'
+          }`}
+        >
+          {wb.uiMode === 'product' ? (
+            <>
+              <Code2 className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">Dev Mode</span>
+            </>
+          ) : (
+            <>
+              <Sparkles className="h-3.5 w-3.5 text-[var(--bm-accent)]" />
+              <span className="hidden lg:inline">Product Mode</span>
+            </>
+          )}
+        </button>
 
         <div className="mx-0.5 h-4 w-px bg-[var(--bm-border)]" />
 
